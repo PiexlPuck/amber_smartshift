@@ -1,0 +1,11 @@
+{
+  "domain": "amber_smartshift",
+  "name": "Amber SmartShift",
+  "codeowners": ["@PiexlPuck"],
+  "config_flow": true,
+  "documentation": "https://github.com/PiexlPuck/amber_smartshift",
+  "iot_class": "cloud_polling",
+  "issue_tracker": "https://github.com/PiexlPuck/amber_smartshift/issues",
+  "requirements": [],
+  "version": "0.1.0"
+}

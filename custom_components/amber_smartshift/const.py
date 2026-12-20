@@ -1,0 +1,390 @@
+"""Constants and GraphQL documents for the Amber SmartShift integration."""
+from __future__ import annotations
+
+from datetime import timedelta
+
+DOMAIN = "amber_smartshift"
+NAME = "Amber SmartShift"
+
+AMBER_GRAPHQL_URL = "https://backend.amber.com.au/graphql"
+AMBER_ENV = "prod"
+
+COGNITO_REGION = "ap-southeast-2"
+COGNITO_USER_POOL_ID = "ap-southeast-2_vPQVymJLn"
+COGNITO_CLIENT_ID = "11naqf0mbruts1osrjsnl2ee1"
+COGNITO_IDP_URL = f"https://cognito-idp.{COGNITO_REGION}.amazonaws.com/"
+
+DEFAULT_SCAN_INTERVAL = timedelta(seconds=60)
+DEFAULT_OVERRIDE_DURATION_MINUTES = 60
+
+CONF_EMAIL = "email"
+CONF_PASSWORD = "password"
+CONF_SITE_ID = "site_id"
+CONF_SITE_NAME = "site_name"
+CONF_ID_TOKEN = "id_token"
+CONF_ACCESS_TOKEN = "access_token"
+CONF_REFRESH_TOKEN = "refresh_token"
+CONF_TOKEN_EXPIRES_AT = "token_expires_at"
+CONF_SCAN_INTERVAL = "scan_interval"
+
+OVERRIDE_CHARGE = "charge"
+OVERRIDE_DISCHARGE = "discharge"
+OVERRIDE_PRESERVE = "preserve-charge"
+OVERRIDE_SELF_CONSUME = "self-consume"
+
+OVERRIDE_VALUES = [
+    OVERRIDE_CHARGE,
+    OVERRIDE_DISCHARGE,
+    OVERRIDE_PRESERVE,
+    OVERRIDE_SELF_CONSUME,
+]
+
+ACTIVITY_LEVELS = [
+    "patient",
+    "balanced",
+    "active",
+]
+
+STRATEGY_PROFILES = [
+    "conservative",
+    "balanced",
+    "aggressive",
+]
+
+QUERY_SETTINGS_SITES = """
+query Settings($siteId: String) {
+  whoami
+  settings(siteId: $siteId) {
+    selectedSiteId
+    siteIds
+    sites {
+      siteId
+      siteStatus
+      fullAddress
+      siteName
+      nmi
+    }
+  }
+}
+"""
+
+# Combined read query matching exact fields used by the Amber mobile app v6.33.0
+QUERY_SMARTSHIFT_STATE = """
+query SmartShiftState($siteId: String, $env: String!, $showSolarPrice: Boolean) {
+  smartshiftExperience(siteId: $siteId, env: $env) {
+    batteryEnrolled
+    solarEnrolled
+    evEnrolled
+    evDevicesEnrolled
+  }
+  smartshiftBatteryStrategyConfig(siteId: $siteId) {
+    siteId
+    configId
+    status
+    solverStrategyName
+    profile
+    globalKillswitchEnabled
+  }
+  smartshiftUserSettings(siteId: $siteId) {
+    solarCurtailment {
+      enabled
+      supported
+      supportedCurtailmentTypes
+    }
+    battery {
+      entityId
+      minReserveLevel {
+        value
+        editable
+      }
+    }
+  }
+  smartshift {
+    batterySetting(siteId: $siteId) {
+      siteId
+      configs {
+        siteId
+        configId
+      }
+      selectedConfigId
+    }
+    automationSettings(siteId: $siteId) {
+      activityLevel
+      batteryModeSetupRequired
+      batteryStrategyProfileMigrated
+      batteryStrategyProfileMigrationUnsupportedReason
+      flow
+      homeReserveLevelPercent
+      outageReserveLevels {
+        entityId
+        valuePercent
+      }
+    }
+    batteryReserveCapabilities(siteId: $siteId) {
+      batteries {
+        entityId
+        tier
+        currentMinimumReserveLevelPercent
+        recommendedOutageReservePercent
+        nominalCapacityWh
+        minimumDischargeCommandLevelPercent
+      }
+    }
+    live(siteId: $siteId) {
+      sitePowerW
+      solarPowerW
+      fixedLoadPowerW
+      batteryPowerW
+      batteryEnergyWh
+      batteryMaxEnergyWh
+      powerState
+      powerStateDescription
+      powerStateAction
+      powerStateActionTitle
+      powerStateActionDescription
+      stateOfChargePercentage
+      currentGeneralUsagePrice
+      currentFeedInPrice
+      currentRenewablePercentage
+      liveMetrics {
+        __typename
+        ... on SmartShiftMetricsWithInterval {
+          intervalStart
+          intervalEnd
+          importCostsCents
+          exportEarningsCents
+          totalEarningsCents
+          siteImportKWh
+          siteExportKWh
+          siteNetKWh
+          batteryImportKWh
+          batteryExportKWh
+          batteryNetKWh
+          solarExportKWh
+          fixedLoadNetKWh
+          gridToFixedLoad
+          solarToFixedLoad
+          batteryToFixedLoad
+          gridToBattery
+          batteryToGrid
+          solarToBattery
+          solarToGrid
+        }
+        ... on SmartShiftDataError {
+          type
+          title
+          message
+        }
+      }
+    }
+    plan(siteId: $siteId, env: $env) {
+      powerState
+      powerStateDescription
+      powerStateAction
+      powerStateActionTitle
+      powerStateActionDescription
+      stateOfChargePercentage
+      forecastData {
+        __typename
+        ... on PastAndForecastData {
+          past {
+            periodStart
+            periodEnd
+            generalUsagePriceCents
+            feedInPriceCents
+            batteryEnergyWh
+            solarPowerW
+            fixedLoadPowerW
+            actionDescriptions
+            actionDecisions {
+              __typename
+              ... on SmartShiftBatteryActionDecision {
+                entityId
+                batteryAction: action
+                reason
+              }
+              ... on SmartShiftSolarActionDecision {
+                entityId
+                solarAction: action
+                reason
+              }
+            }
+          }
+          forecast {
+            periodStart
+            periodEnd
+            generalUsagePriceCents
+            feedInPriceCents
+            generalUsageSeriesPriceCents {
+              p10
+              optimisationPrice
+              p90
+            }
+            feedInSeriesPriceCents {
+              p10
+              optimisationPrice
+              p90
+            }
+            batteryEnergyWh
+            solarPowerW
+            fixedLoadPowerW
+            actionDescriptions
+            actionDecisions {
+              __typename
+              ... on SmartShiftBatteryActionDecision {
+                entityId
+                batteryAction: action
+                reason
+              }
+              ... on SmartShiftSolarActionDecision {
+                entityId
+                solarAction: action
+                reason
+              }
+            }
+          }
+          forecastError {
+            type
+            title
+            message
+          }
+        }
+        ... on SmartShiftDataError {
+          type
+          title
+          message
+        }
+      }
+    }
+    batteryOverridesInfo(siteId: $siteId) {
+      effectiveOverride {
+        overrideId
+        value
+        validFrom
+        validTo
+        state
+        estimatedStartDate
+        estimatedEndDate
+        isEvOverride
+      }
+    }
+  }
+  sitePricing(siteId: $siteId, showSolarPrice: $showSolarPrice) {
+    meterWindows {
+      usageType
+      currentPeriod {
+        demandWindow
+      }
+    }
+  }
+}
+"""
+
+MUTATION_ADD_BATTERY_OVERRIDE = """
+mutation SmartShiftAddBatteryOverride($input: AddBatteryOverrideInput!) {
+  smartshift {
+    addBatteryOverride(input: $input) {
+      siteId
+      configId
+      overrideId
+      value
+      validFrom
+      validTo
+    }
+  }
+}
+"""
+
+MUTATION_UPDATE_BATTERY_OVERRIDE = """
+mutation SmartShiftUpdateBatteryOverride($input: UpdateBatteryOverrideInput!) {
+  smartshift {
+    updateBatteryOverride(input: $input) {
+      siteId
+      configId
+      overrideId
+      value
+      validFrom
+      validTo
+    }
+  }
+}
+"""
+
+MUTATION_CANCEL_BATTERY_OVERRIDE = """
+mutation SmartShiftCancelBatteryOverride($input: CancelBatteryOverrideInput!) {
+  smartshift {
+    cancelBatteryOverride(input: $input) {
+      siteId
+      configId
+      overrideId
+      value
+      validFrom
+      validTo
+    }
+  }
+}
+"""
+
+MUTATION_UPDATE_DEVICE_SETTINGS = """
+mutation UpdateSmartShiftDeviceSettings($input: UpdateSmartShiftDeviceSettingsInput!) {
+  updateSmartShiftDeviceSettings(input: $input) {
+    deviceId
+    settings {
+      optimisationEnabled
+    }
+  }
+}
+"""
+
+MUTATION_TOGGLE_SOLAR_CURTAILMENT = """
+mutation ToggleSolarCurtailmentStatus($input: ToggleSolarCurtailmentStatusInput!) {
+  toggleSolarCurtailmentStatus(input: $input) {
+    siteId
+    configId
+    enabled
+  }
+}
+"""
+
+MUTATION_UPDATE_STRATEGY_PROFILE = """
+mutation SmartshiftBatteryStrategyProfileUpdate(
+  $input: SmartShiftBatteryStrategyProfileUpdateInput!
+) {
+  smartshiftBatteryStrategyProfileUpdate(input: $input)
+}
+"""
+
+MUTATION_UPDATE_AUTOMATION_SETTINGS = """
+mutation UpdateSmartshiftAutomationSettings(
+  $siteId: String!
+  $activityLevel: SmartshiftAutomationActivityLevel!
+  $homeReserveLevelPercent: Percentage!
+  $outageReserveLevels: [SmartshiftAutomationOutageReserveLevelInput!]!
+) {
+  smartshift {
+    automationSettingsUpdate(
+      input: {
+        siteId: $siteId
+        activityLevel: $activityLevel
+        homeReserveLevelPercent: $homeReserveLevelPercent
+        outageReserveLevels: $outageReserveLevels
+      }
+    ) {
+      activityLevel
+      homeReserveLevelPercent
+      outageReserveLevels {
+        entityId
+        valuePercent
+      }
+    }
+  }
+}
+"""
+
+MUTATION_UPDATE_MIN_RESERVE_LEVEL = """
+mutation SmartShiftMinReserveLevelUpdate(
+  $input: SmartShiftBatteryMinReserveLevelInput!
+) {
+  smartshiftBatteryMinReserveLevelUpdate(input: $input)
+}
+"""

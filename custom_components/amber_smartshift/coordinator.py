@@ -1,0 +1,209 @@
+"""DataUpdateCoordinator for Amber SmartShift."""
+from __future__ import annotations
+
+from datetime import timedelta
+import logging
+from typing import Any
+
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
+from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+
+from .api import AmberApiError, AmberSmartShiftApiClient, normalize_plan_intervals
+from .cognito import CognitoAuthError
+from .const import (
+    CONF_SCAN_INTERVAL,
+    CONF_SITE_ID,
+    CONF_SITE_NAME,
+    DEFAULT_OVERRIDE_DURATION_MINUTES,
+    DEFAULT_SCAN_INTERVAL,
+    DOMAIN,
+    NAME,
+)
+
+_LOGGER = logging.getLogger(__name__)
+
+
+class AmberSmartShiftCoordinator(DataUpdateCoordinator[dict[str, Any]]):
+    """Coordinator that polls Amber SmartShift live state, plan, and settings."""
+
+    config_entry: ConfigEntry
+
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        config_entry: ConfigEntry,
+        api: AmberSmartShiftApiClient,
+    ) -> None:
+        self.api = api
+        self.site_id: str = config_entry.data[CONF_SITE_ID]
+        self.site_name: str = config_entry.data.get(CONF_SITE_NAME) or self.site_id
+        self.override_duration_minutes: int = DEFAULT_OVERRIDE_DURATION_MINUTES
+
+        scan_seconds = config_entry.options.get(
+            CONF_SCAN_INTERVAL,
+            int(DEFAULT_SCAN_INTERVAL.total_seconds()),
+        )
+        super().__init__(
+            hass,
+            _LOGGER,
+            config_entry=config_entry,
+            name=f"{DOMAIN}_{self.site_id}",
+            update_interval=timedelta(seconds=max(30, int(scan_seconds))),
+        )
+
+    @property
+    def device_info(self) -> DeviceInfo:
+        """Return Home Assistant DeviceInfo grouping all SmartShift entities for this site."""
+        return DeviceInfo(
+            identifiers={(DOMAIN, self.site_id)},
+            name=f"{NAME} ({self.site_name})",
+            manufacturer="Amber Electric",
+            model="SmartShift Cloud VPP",
+            entry_type=DeviceEntryType.SERVICE,
+            configuration_url="https://app.amber.com.au",
+        )
+
+    @property
+    def strategy_config(self) -> dict[str, Any]:
+        """Return smartshiftBatteryStrategyConfig dict."""
+        return (self.data or {}).get("smartshiftBatteryStrategyConfig") or {}
+
+    @property
+    def smartshift_root(self) -> dict[str, Any]:
+        """Return nested smartshift GraphQL object."""
+        return (self.data or {}).get("smartshift") or {}
+
+    @property
+    def user_settings(self) -> dict[str, Any]:
+        """Return smartshiftUserSettings dict."""
+        return (self.data or {}).get("smartshiftUserSettings") or {}
+
+    @property
+    def live(self) -> dict[str, Any]:
+        """Return smartshift.live telemetry dict."""
+        return self.smartshift_root.get("live") or {}
+
+    @property
+    def plan(self) -> dict[str, Any]:
+        """Return smartshift.plan dict."""
+        return self.smartshift_root.get("plan") or {}
+
+    @property
+    def automation_settings(self) -> dict[str, Any]:
+        """Return smartshift.automationSettings dict."""
+        return self.smartshift_root.get("automationSettings") or {}
+
+    @property
+    def config_id(self) -> str | None:
+        """Return active SmartShift battery configId required by control mutations."""
+        cid = self.strategy_config.get("configId")
+        if cid:
+            return str(cid)
+        bset = self.smartshift_root.get("batterySetting") or {}
+        if bset.get("selectedConfigId"):
+            return str(bset["selectedConfigId"])
+        configs = bset.get("configs") or []
+        if configs and configs[0].get("configId"):
+            return str(configs[0]["configId"])
+        return None
+
+    @property
+    def effective_override(self) -> dict[str, Any] | None:
+        """Return currently effective manual battery override, if any."""
+        info = self.smartshift_root.get("batteryOverridesInfo") or {}
+        eff = info.get("effectiveOverride")
+        if isinstance(eff, dict) and eff.get("overrideId"):
+            return eff
+        return None
+
+    @property
+    def is_optimisation_enabled(self) -> bool:
+        """Return True if SmartShift automatic battery optimisation is enabled."""
+        status = str(self.strategy_config.get("status") or "").lower()
+        killswitch = bool(self.strategy_config.get("globalKillswitchEnabled"))
+        return status == "enabled" and not killswitch
+
+    @property
+    def normalized_forecast_plan(self) -> list[dict[str, Any]]:
+        """Return normalized list of upcoming SmartShift plan intervals."""
+        return (self.data or {}).get("_normalized_forecast", [])
+
+    @property
+    def normalized_past_plan(self) -> list[dict[str, Any]]:
+        """Return normalized list of recent past SmartShift plan intervals."""
+        return (self.data or {}).get("_normalized_past", [])
+
+    async def _async_update_data(self) -> dict[str, Any]:
+        """Fetch latest SmartShift state, telemetry, and 24h plan."""
+        try:
+            raw = await self.api.async_get_smartshift_state(self.site_id)
+        except CognitoAuthError as err:
+            raise ConfigEntryAuthFailed(f"Amber authentication failed: {err}") from err
+        except AmberApiError as err:
+            raise UpdateFailed(f"Error fetching Amber SmartShift state: {err}") from err
+        except Exception as err:
+            raise UpdateFailed(f"Unexpected error communicating with Amber: {err}") from err
+
+        ss = raw.get("smartshift") or {}
+        live = ss.get("live") or {}
+        plan = ss.get("plan") or {}
+        max_wh = live.get("batteryMaxEnergyWh")
+        fdata = plan.get("forecastData") or {}
+
+        if fdata.get("__typename") == "PastAndForecastData":
+            raw["_normalized_forecast"] = normalize_plan_intervals(
+                fdata.get("forecast"), max_wh
+            )
+            raw["_normalized_past"] = normalize_plan_intervals(
+                fdata.get("past"), max_wh
+            )
+        else:
+            raw["_normalized_forecast"] = []
+            raw["_normalized_past"] = []
+
+        return raw
+
+    async def async_trigger_override(
+        self,
+        override_value: str,
+        duration_minutes: int | None = None,
+    ) -> None:
+        """Start or replace a manual SmartShift battery override, then refresh."""
+        cid = self.config_id
+        if not cid:
+            raise AmberApiError("No SmartShift battery configId found for this site")
+
+        dur = duration_minutes or self.override_duration_minutes
+        eff = self.effective_override
+        if eff and eff.get("overrideId"):
+            # Cancel existing override first or update it cleanly
+            try:
+                await self.api.async_cancel_battery_override(
+                    self.site_id, cid, str(eff["overrideId"])
+                )
+            except AmberApiError:
+                _LOGGER.debug("Ignoring error cancelling prior override before adding new one")
+
+        await self.api.async_add_battery_override(
+            site_id=self.site_id,
+            config_id=cid,
+            override_value=override_value,
+            duration_minutes=dur,
+        )
+        await self.async_request_refresh()
+
+    async def async_cancel_override(self) -> None:
+        """Cancel the active manual battery override, if any, and refresh."""
+        cid = self.config_id
+        eff = self.effective_override
+        if not cid or not eff or not eff.get("overrideId"):
+            return
+        await self.api.async_cancel_battery_override(
+            site_id=self.site_id,
+            config_id=cid,
+            override_id=str(eff["overrideId"]),
+        )
+        await self.async_request_refresh()

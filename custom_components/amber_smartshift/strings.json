@@ -1,0 +1,47 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Sign in to Amber Electric",
+        "description": "Enter the email and password you use for the Amber Electric mobile app.",
+        "data": {
+          "email": "Email",
+          "password": "Password"
+        }
+      },
+      "mfa": {
+        "title": "Verify Amber Sign-In",
+        "description": "Enter the verification code ({challenge}) sent to your account.",
+        "data": {
+          "code": "Verification code"
+        }
+      },
+      "site": {
+        "title": "Select Amber Site",
+        "description": "Choose which Amber Electric site to manage with SmartShift.",
+        "data": {
+          "site_id": "Site"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Unable to connect to Amber Electric servers.",
+      "invalid_auth": "Invalid email or password.",
+      "invalid_mfa": "Invalid verification code."
+    },
+    "abort": {
+      "already_configured": "This Amber site is already configured.",
+      "no_sites": "No active sites were found on this Amber account."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Amber SmartShift Options",
+        "data": {
+          "scan_interval": "Polling interval"
+        }
+      }
+    }
+  }
+}

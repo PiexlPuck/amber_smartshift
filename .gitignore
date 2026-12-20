@@ -1,0 +1,15 @@
+# Local APK / reverse-engineering artifacts
+APK/
+*.apk
+*.xapk
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# Secrets & local env
+.env
+*.local

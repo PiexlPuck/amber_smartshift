@@ -1,0 +1,59 @@
+set_battery_override:
+  name: Set SmartShift Battery Override
+  description: Manually override SmartShift to charge, discharge (dispatch), preserve charge, or self-consume for a set duration.
+  fields:
+    action:
+      name: Action
+      description: Manual battery control mode to activate.
+      required: true
+      example: "preserve-charge"
+      selector:
+        select:
+          options:
+            - label: "Charge from Grid"
+              value: "charge"
+            - label: "Dispatch / Discharge to Grid"
+              value: "discharge"
+            - label: "Preserve Battery Charge"
+              value: "preserve-charge"
+            - label: "Self-Consume"
+              value: "self-consume"
+    duration_minutes:
+      name: Duration (minutes)
+      description: How long the manual override should stay active before returning control to SmartShift.
+      required: false
+      default: 60
+      selector:
+        number:
+          min: 5
+          max: 1440
+          step: 5
+          unit_of_measurement: "min"
+    site_id:
+      name: Site ID
+      description: Optional Amber siteId if you have multiple sites configured.
+      required: false
+      selector:
+        text:
+
+cancel_battery_override:
+  name: Cancel SmartShift Battery Override
+  description: Cancel any active manual battery override and return control to SmartShift automation.
+  fields:
+    site_id:
+      name: Site ID
+      description: Optional Amber siteId if you have multiple sites configured.
+      required: false
+      selector:
+        text:
+
+refresh_plan:
+  name: Refresh SmartShift Plan
+  description: Immediately poll Amber's backend for the latest SmartShift plan and live battery telemetry.
+  fields:
+    site_id:
+      name: Site ID
+      description: Optional Amber siteId if you have multiple sites configured.
+      required: false
+      selector:
+        text:
