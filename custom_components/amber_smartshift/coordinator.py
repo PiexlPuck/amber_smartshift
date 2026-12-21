@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import timedelta
 import logging
+import time
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
@@ -25,9 +26,11 @@ from .const import (
 
 _LOGGER = logging.getLogger(__name__)
 
+FINANCIAL_CACHE_TTL_SECONDS = 900  # Poll costSoFar & valueMetrics every 15 minutes
+
 
 class AmberSmartShiftCoordinator(DataUpdateCoordinator[dict[str, Any]]):
-    """Coordinator that polls Amber SmartShift live state, plan, and settings."""
+    """Coordinator that polls Amber SmartShift live state, plan, settings, and financials."""
 
     config_entry: ConfigEntry
 
@@ -41,6 +44,8 @@ class AmberSmartShiftCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.site_id: str = config_entry.data[CONF_SITE_ID]
         self.site_name: str = config_entry.data.get(CONF_SITE_NAME) or self.site_id
         self.override_duration_minutes: int = DEFAULT_OVERRIDE_DURATION_MINUTES
+        self._cached_financials: dict[str, Any] = {}
+        self._financials_fetched_at: float = 0.0
 
         scan_seconds = config_entry.options.get(
             CONF_SCAN_INTERVAL,
@@ -85,6 +90,52 @@ class AmberSmartShiftCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def live(self) -> dict[str, Any]:
         """Return smartshift.live telemetry dict."""
         return self.smartshift_root.get("live") or {}
+
+    @property
+    def live_metrics(self) -> dict[str, Any]:
+        """Return today's cumulative SmartShiftMetricsWithInterval dict, if available."""
+        lm = self.live.get("liveMetrics") or {}
+        if lm.get("__typename") == "SmartShiftMetricsWithInterval":
+            return lm
+        return {}
+
+    @property
+    def during_control_summary(self) -> dict[str, Any]:
+        """Return cost/energy summary accumulated during an active manual override."""
+        info = self.smartshift_root.get("batteryOverridesInfo") or {}
+        summary = info.get("duringControlSummary")
+        return summary if isinstance(summary, dict) else {}
+
+    @property
+    def cost_so_far(self) -> dict[str, Any]:
+        """Return current billing cycle costSoFar breakdown dict."""
+        return (self.data or {}).get("costSoFar") or {}
+
+    @property
+    def value_metrics(self) -> dict[str, Any]:
+        """Return valueMetrics dict (weekly, monthly, and lifetime earnings/savings)."""
+        return (self.data or {}).get("valueMetrics") or {}
+
+    @property
+    def value_metrics_cards(self) -> dict[str, dict[str, Any]]:
+        """Return latest week's metricsCards indexed by __typename."""
+        weeks = self.value_metrics.get("weeks") or []
+        if not weeks:
+            return {}
+        cards: dict[str, dict[str, Any]] = {}
+        for card in weeks[0].get("metricsCards") or []:
+            tname = card.get("__typename")
+            if tname:
+                # For UsageMetricsCard there may be multiple channels; keep 'general' or first
+                if tname == "UsageMetricsCard" and tname in cards:
+                    if str(card.get("usageChannelType", "")).lower() != "general":
+                        continue
+                cards[tname] = card
+        return cards
+
+    def invalidate_financial_cache(self) -> None:
+        """Force the next coordinator refresh to re-fetch costSoFar and valueMetrics."""
+        self._financials_fetched_at = 0.0
 
     @property
     def plan(self) -> dict[str, Any]:
@@ -163,6 +214,26 @@ class AmberSmartShiftCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         else:
             raw["_normalized_forecast"] = []
             raw["_normalized_past"] = []
+
+        now_mono = time.monotonic()
+        if (
+            not self._cached_financials
+            or (now_mono - self._financials_fetched_at) >= FINANCIAL_CACHE_TTL_SECONDS
+        ):
+            try:
+                fin = await self.api.async_get_cost_and_earnings(self.site_id)
+                if fin:
+                    self._cached_financials = fin
+                    self._financials_fetched_at = now_mono
+            except Exception as err:
+                _LOGGER.debug(
+                    "Non-fatal error fetching Amber cost/earnings metrics (using cache): %s",
+                    err,
+                )
+
+        if self._cached_financials:
+            raw["costSoFar"] = self._cached_financials.get("costSoFar")
+            raw["valueMetrics"] = self._cached_financials.get("valueMetrics")
 
         return raw
 

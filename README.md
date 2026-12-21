@@ -24,7 +24,10 @@ Custom Home Assistant integration (`amber_smartshift`) for **viewing Amber Elect
 * **SmartShift 24h Plan (`sensor.<site>_smartshift_plan`):**
   * Current planned action state plus full `forecast` intervals and grouped `schedule_blocks` (start/end time, planned battery & solar decisions, decision reasons, projected battery Wh & SoC %, and forecast import/feed-in prices).
 * **Live Behind-the-Meter Telemetry:**
-  * Battery SoC (`%`), Stored Energy (`Wh`), Battery Power (`W`), Solar Power (`W`), Household Load (`W`), Grid Power (`W`), Live Import & Feed-In Prices (`c/kWh`), Renewables (`%`), Operating State, and Active Override status.
+  * Battery SoC (`%`), Stored Energy (`Wh`), Battery Power (`W`), Solar Power (`W`), Household Load (`W`), Grid Power (`W`), Live Import & Feed-In Prices (`c/kWh`), Renewables (`%`), Operating State, and Active Override status (including live cost/earnings accumulated during an active override).
+* **Cost, Earnings & Bill Preview Sensors (`AUD` & `kWh`):**
+  * **Today (Live, every 60s):** `Today Net Earnings` (`AUD`), `Today Import Cost` (`AUD`), `Today Export Earnings` (`AUD`), `Today Grid Import` (`kWh`), and `Today Grid Export` (`kWh`, with full solar/battery/load/grid kWh flow attributes).
+  * **Billing Cycle & SmartShift Value (every 15m):** `Bill Period Cost So Far` (`AUD`, with full line-item category breakdown in attributes), `Forecast Bill This Period` (`AUD`), `Weekly Export Earnings` (`AUD`), `Monthly Export Earnings` (`AUD`), `Weekly SmartShift Savings` (`AUD`), and `Lifetime SmartShift Value` (`AUD`).
 * **Full SmartShift Controls:**
   * **Switches:** `SmartShift Automation` (on/off) and `Solar Curtailment` (on/off, when supported).
   * **Selects:** `Battery Control Mode` (`Auto (SmartShift)`, `Charge`, `Discharge (Dispatch)`, `Preserve Charge`, `Self-Consume`) and `SmartShift Aggressiveness` (`patient` / `balanced` / `active` or `conservative` / `balanced` / `aggressive`).
@@ -136,7 +139,30 @@ series:
       return forecast.map(p => [new Date(p.period_start).getTime(), p.feed_in_price_cents]);
 ```
 
-### 3. Example Home Assistant Automation (Preserve Battery While EV Charges)
+### 3. Current Bill Breakdown Card (Native Markdown Card)
+
+```yaml
+type: markdown
+title: Amber Bill & Earnings Summary
+content: >
+  **Today Net:** ${{ states('sensor.amber_smartshift_my_home_today_net_earnings') }}
+  (Import: ${{ states('sensor.amber_smartshift_my_home_today_import_cost') }} · Export: ${{ states('sensor.amber_smartshift_my_home_today_export_earnings') }})
+
+  **Current Bill So Far:** ${{ states('sensor.amber_smartshift_my_home_bill_period_cost_so_far') }}
+  (Forecast: ${{ states('sensor.amber_smartshift_my_home_forecast_bill_this_period') }})
+
+  **SmartShift Value:** Weekly Earnings ${{ states('sensor.amber_smartshift_my_home_weekly_export_earnings') }} · Lifetime ${{ states('sensor.amber_smartshift_my_home_lifetime_smartshift_value') }}
+
+  | Bill Category | Item | Qty | Rate | Total |
+  | :--- | :--- | :---: | :---: | ---: |
+  {% for cat in state_attr('sensor.amber_smartshift_my_home_bill_period_cost_so_far', 'categories') or [] -%}
+    {% for li in cat.line_items or [] -%}
+  | {{ cat.title }} | {{ li.description }} | {{ li.quantity }} {{ li.unit or '' }} | {{ li.rate or '-' }} | ${{ li.value_aud }} |
+    {% endfor -%}
+  {% endfor %}
+```
+
+### 4. Example Home Assistant Automation (Preserve Battery While EV Charges)
 
 ```yaml
 alias: "Preserve Home Battery When EV Starts Charging"

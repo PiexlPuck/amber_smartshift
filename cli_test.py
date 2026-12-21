@@ -195,14 +195,16 @@ async def _run() -> None:
 
         site_id = args.site_id or sites[0]["siteId"]
         state = await api.async_get_smartshift_state(site_id)
+        financials = await api.async_get_cost_and_earnings(site_id)
 
         if args.raw_json:
-            print(json.dumps(state, indent=2))
+            print(json.dumps({"state": state, "financials": financials}, indent=2))
             return
 
         cfg = state.get("smartshiftBatteryStrategyConfig") or {}
         ss = state.get("smartshift") or {}
         live = ss.get("live") or {}
+        lm = live.get("liveMetrics") or {}
         plan = ss.get("plan") or {}
         eff = (ss.get("batteryOverridesInfo") or {}).get("effectiveOverride")
 
@@ -233,7 +235,46 @@ async def _run() -> None:
             f"  Live Prices      : Import={live.get('currentGeneralUsagePrice')} c/kWh | "
             f"Feed-In={live.get('currentFeedInPrice')} c/kWh"
         )
+        if lm.get("__typename") == "SmartShiftMetricsWithInterval":
+            net_aud = (lm.get("totalEarningsCents") or 0) / 100.0
+            imp_aud = (lm.get("importCostsCents") or 0) / 100.0
+            exp_aud = (lm.get("exportEarningsCents") or 0) / 100.0
+            print(
+                f"  Today Financials : Net=${net_aud:.2f} | Import Cost=${imp_aud:.2f} "
+                f"({lm.get('siteImportKWh')} kWh) | Export Earnings=${exp_aud:.2f} ({lm.get('siteExportKWh')} kWh)"
+            )
         print(f"  Active Override  : {eff if eff else 'None (Auto)'}")
+
+        csf = (financials or {}).get("costSoFar") or {}
+        vm = (financials or {}).get("valueMetrics") or {}
+        if csf or vm:
+            print("\n=== Bill, Cost & SmartShift Earnings ===")
+            if csf:
+                print(
+                    f"  Bill Cost So Far : ${csf.get('total')} "
+                    f"({csf.get('from')} -> {csf.get('to')}, {csf.get('duration')})"
+                )
+            if vm.get("lifeTimeA4BValueDollars") is not None:
+                print(f"  Lifetime Value   : ${vm.get('lifeTimeA4BValueDollars')}")
+            weeks = vm.get("weeks") or []
+            if weeks:
+                for card in weeks[0].get("metricsCards") or []:
+                    t = card.get("__typename")
+                    if t == "EarningsMetricsCard":
+                        print(
+                            f"  Export Earnings  : Weekly=${(card.get('weeklyEarningsCents') or 0)/100:.2f} | "
+                            f"Monthly=${(card.get('monthlyEarningsCents') or 0)/100:.2f}"
+                        )
+                    elif t == "SavingsMetricsCard":
+                        print(
+                            f"  Weekly Savings   : ${(card.get('weeklySavingCents') or 0)/100:.2f} "
+                            f"(Last week: ${(card.get('lastWeekSavingCents') or 0)/100:.2f})"
+                        )
+                    elif t == "CurrentBillMetricsCard":
+                        print(
+                            f"  Bill Forecast    : ${card.get('forecastBillThisBillPeriodDollars')} "
+                            f"(Current spend: ${card.get('currentSpendThisBillPeriodDollar')})"
+                        )
 
         fdata = plan.get("forecastData") or {}
         if fdata.get("__typename") == "PastAndForecastData":

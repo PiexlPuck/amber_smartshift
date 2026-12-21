@@ -138,6 +138,7 @@ def _async_register_services(hass: HomeAssistant) -> None:
     async def _handle_refresh_plan(call: ServiceCall) -> None:
         site_id: str | None = call.data.get("site_id")
         for coord in _iter_coordinators(hass, site_id):
+            coord.invalidate_financial_cache()
             await coord.async_request_refresh()
 
     hass.services.async_register(

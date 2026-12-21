@@ -1,8 +1,9 @@
-"""Sensor entities for Amber SmartShift (24h Plan, Active Override, and Live Telemetry)."""
+"""Sensor entities for Amber SmartShift (24h Plan, Cost/Earnings, Override, and Live Telemetry)."""
 from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+import re
 from typing import Any
 
 from homeassistant.components.sensor import (
@@ -19,6 +20,38 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN
 from .coordinator import AmberSmartShiftCoordinator
+
+CURRENCY_AUD = "AUD"
+_NUM_RE = re.compile(r"-?\d+(?:\.\d+)?")
+
+
+def _to_float(val: Any) -> float | None:
+    """Safely convert a GraphQL numeric scalar or value dict to float."""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        return float(val)
+    if isinstance(val, str):
+        cleaned = val.replace(",", "").strip()
+        m = _NUM_RE.search(cleaned)
+        return float(m.group(0)) if m else None
+    if isinstance(val, dict):
+        for k in ("value", "rawValue", "amount", "formatValue"):
+            if k in val:
+                return _to_float(val[k])
+    return None
+
+
+def _cents_to_aud(val: Any) -> float | None:
+    """Convert a cents value to AUD dollars rounded to 2 decimal places."""
+    num = _to_float(val)
+    return round(num / 100.0, 2) if num is not None else None
+
+
+def _dollars_to_aud(val: Any) -> float | None:
+    """Round a dollar value to 2 decimal places."""
+    num = _to_float(val)
+    return round(num, 2) if num is not None else None
 
 
 def summarize_action_blocks(intervals: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -59,99 +92,310 @@ def summarize_action_blocks(intervals: list[dict[str, Any]]) -> list[dict[str, A
 
 
 @dataclass(frozen=True, kw_only=True)
-class SmartShiftTelemetrySensorDescription(SensorEntityDescription):
-    """Describe a live telemetry sensor from smartshift.live."""
+class SmartShiftSensorDescription(SensorEntityDescription):
+    """Describe a declarative sensor backed by AmberSmartShiftCoordinator."""
 
     value_fn: Callable[[AmberSmartShiftCoordinator], Any]
+    attrs_fn: Callable[[AmberSmartShiftCoordinator], dict[str, Any]] | None = None
 
 
-TELEMETRY_SENSORS: tuple[SmartShiftTelemetrySensorDescription, ...] = (
-    SmartShiftTelemetrySensorDescription(
+TELEMETRY_AND_FINANCIAL_SENSORS: tuple[SmartShiftSensorDescription, ...] = (
+    # --- Live Telemetry ---
+    SmartShiftSensorDescription(
         key="battery_soc",
         name="Battery State of Charge",
         native_unit_of_measurement=PERCENTAGE,
         device_class=SensorDeviceClass.BATTERY,
         state_class=SensorStateClass.MEASUREMENT,
-        value_fn=lambda c: c.live.get("stateOfChargePercentage"),
+        value_fn=lambda c: _to_float(c.live.get("stateOfChargePercentage")),
     ),
-    SmartShiftTelemetrySensorDescription(
+    SmartShiftSensorDescription(
         key="battery_energy",
         name="Battery Stored Energy",
         native_unit_of_measurement=UnitOfEnergy.WATT_HOUR,
         device_class=SensorDeviceClass.ENERGY_STORAGE,
         state_class=SensorStateClass.MEASUREMENT,
-        value_fn=lambda c: c.live.get("batteryEnergyWh"),
+        value_fn=lambda c: _to_float(c.live.get("batteryEnergyWh")),
     ),
-    SmartShiftTelemetrySensorDescription(
+    SmartShiftSensorDescription(
         key="battery_power",
         name="Battery Power",
         native_unit_of_measurement=UnitOfPower.WATT,
         device_class=SensorDeviceClass.POWER,
         state_class=SensorStateClass.MEASUREMENT,
         icon="mdi:battery-charging",
-        value_fn=lambda c: c.live.get("batteryPowerW"),
+        value_fn=lambda c: _to_float(c.live.get("batteryPowerW")),
     ),
-    SmartShiftTelemetrySensorDescription(
+    SmartShiftSensorDescription(
         key="solar_power",
         name="Solar Power",
         native_unit_of_measurement=UnitOfPower.WATT,
         device_class=SensorDeviceClass.POWER,
         state_class=SensorStateClass.MEASUREMENT,
         icon="mdi:solar-power",
-        value_fn=lambda c: c.live.get("solarPowerW"),
+        value_fn=lambda c: _to_float(c.live.get("solarPowerW")),
     ),
-    SmartShiftTelemetrySensorDescription(
+    SmartShiftSensorDescription(
         key="load_power",
         name="Household Load Power",
         native_unit_of_measurement=UnitOfPower.WATT,
         device_class=SensorDeviceClass.POWER,
         state_class=SensorStateClass.MEASUREMENT,
         icon="mdi:home-lightning-bolt",
-        value_fn=lambda c: c.live.get("fixedLoadPowerW"),
+        value_fn=lambda c: _to_float(c.live.get("fixedLoadPowerW")),
     ),
-    SmartShiftTelemetrySensorDescription(
+    SmartShiftSensorDescription(
         key="site_power",
         name="Grid Power",
         native_unit_of_measurement=UnitOfPower.WATT,
         device_class=SensorDeviceClass.POWER,
         state_class=SensorStateClass.MEASUREMENT,
         icon="mdi:transmission-tower",
-        value_fn=lambda c: c.live.get("sitePowerW"),
+        value_fn=lambda c: _to_float(c.live.get("sitePowerW")),
     ),
-    SmartShiftTelemetrySensorDescription(
+    SmartShiftSensorDescription(
         key="general_price",
         name="Current Import Price",
         native_unit_of_measurement="c/kWh",
         state_class=SensorStateClass.MEASUREMENT,
         icon="mdi:currency-usd",
-        value_fn=lambda c: (
-            round(float(c.live["currentGeneralUsagePrice"]), 2)
-            if c.live.get("currentGeneralUsagePrice") is not None
-            else None
-        ),
+        value_fn=lambda c: _dollars_to_aud(c.live.get("currentGeneralUsagePrice")),
     ),
-    SmartShiftTelemetrySensorDescription(
+    SmartShiftSensorDescription(
         key="feed_in_price",
         name="Current Feed-In Price",
         native_unit_of_measurement="c/kWh",
         state_class=SensorStateClass.MEASUREMENT,
         icon="mdi:solar-panel",
-        value_fn=lambda c: (
-            round(float(c.live["currentFeedInPrice"]), 2)
-            if c.live.get("currentFeedInPrice") is not None
-            else None
-        ),
+        value_fn=lambda c: _dollars_to_aud(c.live.get("currentFeedInPrice")),
     ),
-    SmartShiftTelemetrySensorDescription(
+    SmartShiftSensorDescription(
         key="renewables",
         name="Grid Renewables",
         native_unit_of_measurement=PERCENTAGE,
         state_class=SensorStateClass.MEASUREMENT,
         icon="mdi:leaf",
         value_fn=lambda c: (
-            round(float(c.live["currentRenewablePercentage"]), 1)
-            if c.live.get("currentRenewablePercentage") is not None
+            round(float(v), 1)
+            if (v := _to_float(c.live.get("currentRenewablePercentage"))) is not None
             else None
+        ),
+    ),
+    # --- Today's Live SmartShift Costs, Earnings & Energy (from smartshift.live.liveMetrics) ---
+    SmartShiftSensorDescription(
+        key="today_net_earnings",
+        name="Today Net Earnings",
+        native_unit_of_measurement=CURRENCY_AUD,
+        device_class=SensorDeviceClass.MONETARY,
+        state_class=SensorStateClass.TOTAL,
+        icon="mdi:cash-plus",
+        value_fn=lambda c: _cents_to_aud(c.live_metrics.get("totalEarningsCents")),
+        attrs_fn=lambda c: {
+            "interval_start": c.live_metrics.get("intervalStart"),
+            "interval_end": c.live_metrics.get("intervalEnd"),
+            "total_earnings_cents": _to_float(c.live_metrics.get("totalEarningsCents")),
+            "import_costs_cents": _to_float(c.live_metrics.get("importCostsCents")),
+            "export_earnings_cents": _to_float(c.live_metrics.get("exportEarningsCents")),
+            "import_costs_aud": _cents_to_aud(c.live_metrics.get("importCostsCents")),
+            "export_earnings_aud": _cents_to_aud(c.live_metrics.get("exportEarningsCents")),
+            "grid_to_load_kwh": _to_float(c.live_metrics.get("gridToFixedLoad")),
+            "grid_to_battery_kwh": _to_float(c.live_metrics.get("gridToBattery")),
+            "solar_to_load_kwh": _to_float(c.live_metrics.get("solarToFixedLoad")),
+            "solar_to_battery_kwh": _to_float(c.live_metrics.get("solarToBattery")),
+            "solar_to_grid_kwh": _to_float(c.live_metrics.get("solarToGrid")),
+            "battery_to_load_kwh": _to_float(c.live_metrics.get("batteryToFixedLoad")),
+            "battery_to_grid_kwh": _to_float(c.live_metrics.get("batteryToGrid")),
+        },
+    ),
+    SmartShiftSensorDescription(
+        key="today_import_cost",
+        name="Today Import Cost",
+        native_unit_of_measurement=CURRENCY_AUD,
+        device_class=SensorDeviceClass.MONETARY,
+        state_class=SensorStateClass.TOTAL,
+        icon="mdi:transmission-tower-import",
+        value_fn=lambda c: _cents_to_aud(c.live_metrics.get("importCostsCents")),
+        attrs_fn=lambda c: {
+            "import_costs_cents": _to_float(c.live_metrics.get("importCostsCents")),
+            "site_import_kwh": _to_float(c.live_metrics.get("siteImportKWh")),
+            "grid_to_load_kwh": _to_float(c.live_metrics.get("gridToFixedLoad")),
+            "grid_to_battery_kwh": _to_float(c.live_metrics.get("gridToBattery")),
+        },
+    ),
+    SmartShiftSensorDescription(
+        key="today_export_earnings",
+        name="Today Export Earnings",
+        native_unit_of_measurement=CURRENCY_AUD,
+        device_class=SensorDeviceClass.MONETARY,
+        state_class=SensorStateClass.TOTAL,
+        icon="mdi:transmission-tower-export",
+        value_fn=lambda c: _cents_to_aud(c.live_metrics.get("exportEarningsCents")),
+        attrs_fn=lambda c: {
+            "export_earnings_cents": _to_float(c.live_metrics.get("exportEarningsCents")),
+            "site_export_kwh": _to_float(c.live_metrics.get("siteExportKWh")),
+            "battery_to_grid_kwh": _to_float(c.live_metrics.get("batteryToGrid")),
+            "solar_to_grid_kwh": _to_float(c.live_metrics.get("solarToGrid")),
+        },
+    ),
+    SmartShiftSensorDescription(
+        key="today_grid_import",
+        name="Today Grid Import",
+        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+        device_class=SensorDeviceClass.ENERGY,
+        state_class=SensorStateClass.TOTAL_INCREASING,
+        icon="mdi:meter-electric",
+        value_fn=lambda c: (
+            round(v, 3)
+            if (v := _to_float(c.live_metrics.get("siteImportKWh"))) is not None
+            else None
+        ),
+    ),
+    SmartShiftSensorDescription(
+        key="today_grid_export",
+        name="Today Grid Export",
+        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+        device_class=SensorDeviceClass.ENERGY,
+        state_class=SensorStateClass.TOTAL_INCREASING,
+        icon="mdi:solar-power-variant",
+        value_fn=lambda c: (
+            round(v, 3)
+            if (v := _to_float(c.live_metrics.get("siteExportKWh"))) is not None
+            else None
+        ),
+    ),
+    # --- Weekly, Monthly & Lifetime SmartShift Earnings & Bill Forecast (from valueMetrics) ---
+    SmartShiftSensorDescription(
+        key="forecast_bill",
+        name="Forecast Bill This Period",
+        native_unit_of_measurement=CURRENCY_AUD,
+        device_class=SensorDeviceClass.MONETARY,
+        icon="mdi:receipt-text-clock",
+        value_fn=lambda c: _dollars_to_aud(
+            (c.value_metrics_cards.get("CurrentBillMetricsCard") or {}).get(
+                "forecastBillThisBillPeriodDollars"
+            )
+        ),
+        attrs_fn=lambda c: {
+            "current_spend_aud": _dollars_to_aud(
+                (c.value_metrics_cards.get("CurrentBillMetricsCard") or {}).get(
+                    "currentSpendThisBillPeriodDollar"
+                )
+            ),
+            "bill_period_start": (
+                c.value_metrics_cards.get("CurrentBillMetricsCard") or {}
+            ).get("thisBillPeriodStartFrom"),
+            "avg_usage_price_cents_per_kwh": _to_float(
+                (c.value_metrics_cards.get("CurrentBillMetricsCard") or {}).get(
+                    "avgUsagePriceCentsPerKwh"
+                )
+            ),
+            "has_demand_tariff": (
+                c.value_metrics_cards.get("CurrentBillMetricsCard") or {}
+            ).get("hasDemandTariff"),
+        },
+    ),
+    SmartShiftSensorDescription(
+        key="weekly_earnings",
+        name="Weekly Export Earnings",
+        native_unit_of_measurement=CURRENCY_AUD,
+        device_class=SensorDeviceClass.MONETARY,
+        state_class=SensorStateClass.TOTAL,
+        icon="mdi:cash-multiple",
+        value_fn=lambda c: _cents_to_aud(
+            (c.value_metrics_cards.get("EarningsMetricsCard") or {}).get(
+                "weeklyEarningsCents"
+            )
+        ),
+        attrs_fn=lambda c: {
+            "weekly_earnings_cents": _to_float(
+                (c.value_metrics_cards.get("EarningsMetricsCard") or {}).get(
+                    "weeklyEarningsCents"
+                )
+            ),
+            "monthly_earnings_aud": _cents_to_aud(
+                (c.value_metrics_cards.get("EarningsMetricsCard") or {}).get(
+                    "monthlyEarningsCents"
+                )
+            ),
+            "weekly_exports_kwh": _to_float(
+                (c.value_metrics_cards.get("FitMetricsCard") or {}).get(
+                    "weeklyExportsKwh"
+                )
+            ),
+            "weekly_avg_fit_cents_per_kwh": _to_float(
+                (c.value_metrics_cards.get("FitMetricsCard") or {}).get(
+                    "weeklyAvgFitCentsPerKwh"
+                )
+            ),
+            "monthly_avg_fit_cents_per_kwh": _to_float(
+                (c.value_metrics_cards.get("FitMetricsCard") or {}).get(
+                    "monthlyAvgFitCentsPerKwh"
+                )
+            ),
+            "period_label": (
+                (c.value_metrics.get("weeks") or [{}])[0].get("periodLabel")
+                if c.value_metrics.get("weeks")
+                else None
+            ),
+        },
+    ),
+    SmartShiftSensorDescription(
+        key="monthly_earnings",
+        name="Monthly Export Earnings",
+        native_unit_of_measurement=CURRENCY_AUD,
+        device_class=SensorDeviceClass.MONETARY,
+        state_class=SensorStateClass.TOTAL,
+        icon="mdi:calendar-cash",
+        value_fn=lambda c: _cents_to_aud(
+            (c.value_metrics_cards.get("EarningsMetricsCard") or {}).get(
+                "monthlyEarningsCents"
+            )
+        ),
+    ),
+    SmartShiftSensorDescription(
+        key="weekly_savings",
+        name="Weekly SmartShift Savings",
+        native_unit_of_measurement=CURRENCY_AUD,
+        device_class=SensorDeviceClass.MONETARY,
+        state_class=SensorStateClass.TOTAL,
+        icon="mdi:piggy-bank",
+        value_fn=lambda c: _cents_to_aud(
+            (c.value_metrics_cards.get("SavingsMetricsCard") or {}).get(
+                "weeklySavingCents"
+            )
+        ),
+        attrs_fn=lambda c: {
+            "last_week_savings_aud": _cents_to_aud(
+                (c.value_metrics_cards.get("SavingsMetricsCard") or {}).get(
+                    "lastWeekSavingCents"
+                )
+            ),
+            "weekly_import_kwh": _to_float(
+                (c.value_metrics_cards.get("SavingsMetricsCard") or {}).get(
+                    "weeklyImportKwh"
+                )
+            ),
+            "weekly_avg_usage_price_cents_per_kwh": _to_float(
+                (c.value_metrics_cards.get("UsageMetricsCard") or {}).get(
+                    "weeklyAvgUsagePriceCentsPerKwh"
+                )
+            ),
+            "monthly_avg_usage_price_cents_per_kwh": _to_float(
+                (c.value_metrics_cards.get("UsageMetricsCard") or {}).get(
+                    "monthlyAvgUsagePriceCentsPerKwh"
+                )
+            ),
+        },
+    ),
+    SmartShiftSensorDescription(
+        key="lifetime_smartshift_value",
+        name="Lifetime SmartShift Value",
+        native_unit_of_measurement=CURRENCY_AUD,
+        device_class=SensorDeviceClass.MONETARY,
+        state_class=SensorStateClass.TOTAL,
+        icon="mdi:trophy-award",
+        value_fn=lambda c: _dollars_to_aud(
+            c.value_metrics.get("lifeTimeA4BValueDollars")
         ),
     ),
 )
@@ -168,9 +412,11 @@ async def async_setup_entry(
         SmartShiftPlanSensor(coordinator),
         SmartShiftPowerStateSensor(coordinator),
         SmartShiftActiveOverrideSensor(coordinator),
+        SmartShiftBillCostSoFarSensor(coordinator),
     ]
     entities.extend(
-        SmartShiftTelemetrySensor(coordinator, desc) for desc in TELEMETRY_SENSORS
+        SmartShiftDeclarativeSensor(coordinator, desc)
+        for desc in TELEMETRY_AND_FINANCIAL_SENSORS
     )
     async_add_entities(entities)
 
@@ -228,7 +474,7 @@ class SmartShiftPlanSensor(SmartShiftBaseSensor):
             "forecast_intervals_count": len(forecast),
             "schedule_blocks": summarize_action_blocks(forecast),
             "forecast": forecast,
-            "past": past[-12:],  # Keep recent 12 intervals to stay well below HA's 16KB state attr warning if needed
+            "past": past[-12:],
             "forecast_error": fdata.get("forecastError")
             if fdata.get("__typename") == "PastAndForecastData"
             else (fdata if fdata.get("__typename") == "SmartShiftDataError" else None),
@@ -275,7 +521,7 @@ class SmartShiftPowerStateSensor(SmartShiftBaseSensor):
 
 
 class SmartShiftActiveOverrideSensor(SmartShiftBaseSensor):
-    """Sensor showing any active manual or EV SmartShift battery override."""
+    """Sensor showing any active manual or EV SmartShift battery override + live override cost/earnings."""
 
     _attr_name = "Active Override"
     _attr_icon = "mdi:hand-back-right"
@@ -295,7 +541,7 @@ class SmartShiftActiveOverrideSensor(SmartShiftBaseSensor):
         eff = self.coordinator.effective_override
         if not eff:
             return {"active": False}
-        return {
+        attrs: dict[str, Any] = {
             "active": True,
             "override_id": eff.get("overrideId"),
             "value": eff.get("value"),
@@ -306,17 +552,93 @@ class SmartShiftActiveOverrideSensor(SmartShiftBaseSensor):
             "estimated_end": eff.get("estimatedEndDate"),
             "is_ev_override": eff.get("isEvOverride"),
         }
+        summary = self.coordinator.during_control_summary
+        if summary:
+            attrs["during_control_summary"] = summary
+        return attrs
 
 
-class SmartShiftTelemetrySensor(SmartShiftBaseSensor):
-    """Live telemetry sensor backed by smartshift.live."""
+class SmartShiftBillCostSoFarSensor(SmartShiftBaseSensor):
+    """Sensor exposing the current billing cycle net spend/credit and full category breakdown."""
 
-    entity_description: SmartShiftTelemetrySensorDescription
+    _attr_name = "Bill Period Cost So Far"
+    _attr_native_unit_of_measurement = CURRENCY_AUD
+    _attr_device_class = SensorDeviceClass.MONETARY
+    _attr_state_class = SensorStateClass.TOTAL
+    _attr_icon = "mdi:receipt-text"
+
+    def __init__(self, coordinator: AmberSmartShiftCoordinator) -> None:
+        super().__init__(coordinator, "bill_cost_so_far")
+
+    @property
+    def native_value(self) -> float | None:
+        csf = self.coordinator.cost_so_far
+        total = _dollars_to_aud(csf.get("total"))
+        if total is not None:
+            return total
+        bill_card = (
+            self.coordinator.value_metrics_cards.get("CurrentBillMetricsCard") or {}
+        )
+        return _dollars_to_aud(bill_card.get("currentSpendThisBillPeriodDollar"))
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        csf = self.coordinator.cost_so_far
+        bill_card = (
+            self.coordinator.value_metrics_cards.get("CurrentBillMetricsCard") or {}
+        )
+        recent_bill = (
+            self.coordinator.value_metrics_cards.get("MostRecentBillMetricsCard") or {}
+        )
+
+        categories_out: list[dict[str, Any]] = []
+        for cat in csf.get("categories") or []:
+            categories_out.append(
+                {
+                    "title": cat.get("title"),
+                    "type": cat.get("type"),
+                    "total_aud": _dollars_to_aud(cat.get("total")),
+                    "line_items": [
+                        {
+                            "description": li.get("description"),
+                            "type": li.get("type"),
+                            "quantity": _to_float(li.get("quantity")),
+                            "unit": li.get("unit"),
+                            "rate": _to_float(li.get("rate")),
+                            "value_aud": _dollars_to_aud(li.get("value")),
+                        }
+                        for li in (cat.get("lineItems") or [])
+                    ],
+                }
+            )
+
+        return {
+            "period_from": csf.get("from") or bill_card.get("thisBillPeriodStartFrom"),
+            "period_to": csf.get("to"),
+            "duration": csf.get("duration"),
+            "forecast_bill_aud": _dollars_to_aud(
+                bill_card.get("forecastBillThisBillPeriodDollars")
+            ),
+            "avg_usage_price_cents_per_kwh": _to_float(
+                bill_card.get("avgUsagePriceCentsPerKwh")
+            ),
+            "most_recent_bill_aud": _dollars_to_aud(
+                recent_bill.get("monthlyBillDollar")
+            ),
+            "most_recent_bill_period": recent_bill.get("latestCompleteBillingPeriod"),
+            "categories": categories_out,
+        }
+
+
+class SmartShiftDeclarativeSensor(SmartShiftBaseSensor):
+    """Sensor backed by a SmartShiftSensorDescription."""
+
+    entity_description: SmartShiftSensorDescription
 
     def __init__(
         self,
         coordinator: AmberSmartShiftCoordinator,
-        description: SmartShiftTelemetrySensorDescription,
+        description: SmartShiftSensorDescription,
     ) -> None:
         super().__init__(coordinator, description.key)
         self.entity_description = description
@@ -324,3 +646,9 @@ class SmartShiftTelemetrySensor(SmartShiftBaseSensor):
     @property
     def native_value(self) -> Any:
         return self.entity_description.value_fn(self.coordinator)
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        if self.entity_description.attrs_fn is not None:
+            return self.entity_description.attrs_fn(self.coordinator)
+        return None

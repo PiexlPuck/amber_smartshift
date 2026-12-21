@@ -27,6 +27,7 @@ from .const import (
     MUTATION_UPDATE_MIN_RESERVE_LEVEL,
     MUTATION_UPDATE_STRATEGY_PROFILE,
     OVERRIDE_VALUES,
+    QUERY_COST_AND_EARNINGS,
     QUERY_SETTINGS_SITES,
     QUERY_SMARTSHIFT_STATE,
 )
@@ -215,6 +216,18 @@ class AmberSmartShiftApiClient:
             operation_name="SmartShiftState",
         )
         return data
+
+    async def async_get_cost_and_earnings(self, site_id: str) -> dict[str, Any]:
+        """Fetch current billing period cost breakdown (costSoFar) and weekly/monthly/lifetime earnings (valueMetrics)."""
+        return await self.async_graphql(
+            QUERY_COST_AND_EARNINGS,
+            variables={
+                "siteId": site_id,
+                "weekLimit": 1,
+                "weekOffset": 0,
+            },
+            operation_name="SmartShiftCostAndEarnings",
+        )
 
     async def async_add_battery_override(
         self,

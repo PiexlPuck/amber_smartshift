@@ -267,6 +267,75 @@ query SmartShiftState($siteId: String, $env: String!, $showSolarPrice: Boolean) 
         estimatedEndDate
         isEvOverride
       }
+      duringControlSummary {
+        __typename
+        ... on SmartShiftDuringChargeSummary {
+          liveImportPriceCents
+          past {
+            chargeKWh
+            avgImportPriceCents
+            importsFromGridKWh
+            importCostCents
+            finalChargePercentage
+            chargeChangePercentage
+          }
+          forecast {
+            forecastChargeKWh
+            forecastAvgImportPriceCents
+            forecastImportsFromGridKWh
+            finalChargePercentage
+            chargeChangePercentage
+          }
+        }
+        ... on SmartShiftDuringDischargeSummary {
+          liveFitCents
+          past {
+            dischargeKWh
+            avgFitCents
+            exportsToGridKWh
+            exportCostCents
+            finalChargePercentage
+            chargeChangePercentage
+          }
+          forecast {
+            forecastDischargeKWh
+            forecastAvgFitCents
+            forecastExportsToGridKWh
+            finalChargePercentage
+            chargeChangePercentage
+          }
+        }
+        ... on SmartShiftDuringPreserveSummary {
+          liveFitCents
+          liveImportPriceCents
+          past {
+            avgImportPriceCents
+            importsFromGridKWh
+            importCostCents
+            avgFitCents
+            exportsToGridKWh
+            exportCostCents
+            netCostCents
+            finalChargePercentage
+            chargeChangePercentage
+          }
+        }
+        ... on SmartShiftDuringSelfConsumeSummary {
+          liveFitCents
+          liveImportPriceCents
+          past {
+            avgImportPriceCents
+            importsFromGridKWh
+            importCostCents
+            avgFitCents
+            exportsToGridKWh
+            exportCostCents
+            netCostCents
+            finalChargePercentage
+            chargeChangePercentage
+          }
+        }
+      }
     }
   }
   sitePricing(siteId: $siteId, showSolarPrice: $showSolarPrice) {
@@ -274,6 +343,79 @@ query SmartShiftState($siteId: String, $env: String!, $showSolarPrice: Boolean) 
       usageType
       currentPeriod {
         demandWindow
+      }
+    }
+  }
+}
+"""
+
+QUERY_COST_AND_EARNINGS = """
+query SmartShiftCostAndEarnings($siteId: String, $weekLimit: Int!, $weekOffset: Int) {
+  costSoFar(siteId: $siteId) {
+    from
+    to
+    duration
+    total
+    categories {
+      title
+      total
+      type
+      lineItems {
+        type
+        description
+        rate
+        quantity
+        unit
+        value
+      }
+    }
+  }
+  valueMetrics(siteId: $siteId, weekLimit: $weekLimit, weekOffset: $weekOffset) {
+    siteId
+    availableWeeks
+    lifeTimeA4BValueDollars
+    startOfLatestHealthyWeek
+    weeks {
+      index
+      startOfWeek
+      endOfWeek
+      periodLabel
+      periodLabelInShort
+      isHealthy
+      metricsCards {
+        __typename
+        ... on EarningsMetricsCard {
+          weeklyEarningsCents
+          monthlyEarningsCents
+        }
+        ... on SavingsMetricsCard {
+          weeklySavingCents
+          lastWeekSavingCents
+          weeklyImportKwh
+        }
+        ... on FitMetricsCard {
+          weeklyExportsKwh
+          weeklyAvgFitCentsPerKwh
+          monthlyAvgFitCentsPerKwh
+        }
+        ... on UsageMetricsCard {
+          usageChannelType
+          weeklyAvgUsagePriceCentsPerKwh
+          monthlyAvgUsagePriceCentsPerKwh
+          weeklyUsageKwh1dp
+        }
+        ... on CurrentBillMetricsCard {
+          currentSpendThisBillPeriodDollar
+          forecastBillThisBillPeriodDollars
+          thisBillPeriodStartFrom
+          avgUsagePriceCentsPerKwh
+          hasDemandTariff
+        }
+        ... on MostRecentBillMetricsCard {
+          monthlyBillDollar
+          latestCompleteBillingPeriod
+          quarterlyAvgBillDollar
+        }
       }
     }
   }
