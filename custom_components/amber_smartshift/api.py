@@ -29,6 +29,7 @@ from .const import (
     OVERRIDE_VALUES,
     QUERY_COST_AND_EARNINGS,
     QUERY_SETTINGS_SITES,
+    QUERY_SITE_TARIFF_INFO,
     QUERY_SMARTSHIFT_STATE,
 )
 
@@ -222,6 +223,297 @@ def normalize_price_windows(
     return channels
 
 
+def _fmt_hhmm(hm: dict[str, Any] | None) -> str | None:
+    if not isinstance(hm, dict) or hm.get("hour") is None:
+        return None
+    return f"{int(hm['hour']):02d}:{int(hm.get('minute') or 0):02d}"
+
+
+def _fmt_time_range(rng: dict[str, Any] | None) -> str:
+    if not isinstance(rng, dict):
+        return "00:00-24:00"
+    start = _fmt_hhmm(rng.get("from"))
+    end = _fmt_hhmm(rng.get("to"))
+    if not start or not end:
+        return "00:00-24:00"
+    return f"{start}-{end}"
+
+
+def _date_in_season_ranges(now_local: datetime, ranges: list[dict[str, Any]] | None) -> bool:
+    """Return True if local month/day falls inside any of the season date ranges (handles year wrap like Nov-Mar)."""
+    if not ranges:
+        return True
+    cur_md = (now_local.month, now_local.day)
+    for r in ranges:
+        if not isinstance(r, dict):
+            continue
+        fr = r.get("from") or {}
+        to = r.get("to") or {}
+        if not (fr.get("month") and to.get("month")):
+            return True
+        start_md = (int(fr["month"]), int(fr.get("day") or 1))
+        end_md = (int(to["month"]), int(to.get("day") or 31))
+        if start_md <= end_md:
+            if start_md <= cur_md <= end_md:
+                return True
+        else:
+            # Wraps across New Year (e.g., Dec 1 -> Feb 28)
+            if cur_md >= start_md or cur_md <= end_md:
+                return True
+    return False
+
+
+def _day_matches(now_local: datetime, day_type: str | None) -> tuple[bool, int]:
+    """Return (matches, specificity_score) for a tariff day rule ('weekday', 'weekend', 'allWeek', 'default')."""
+    d = str(day_type or "allWeek").strip()
+    dl = d.lower()
+    is_weekend = now_local.weekday() >= 5
+    if dl == "allweek":
+        return True, 1
+    if dl in ("weekday", "workday", "weekdays"):
+        return (not is_weekend), 3
+    if dl in ("weekend", "weekendholiday", "weekends"):
+        return is_weekend, 3
+    if dl == "default":
+        return True, 0
+    # Specific weekday names
+    wday_names = (
+        "monday",
+        "tuesday",
+        "wednesday",
+        "thursday",
+        "friday",
+        "saturday",
+        "sunday",
+    )
+    if dl in wday_names:
+        return (now_local.weekday() == wday_names.index(dl)), 4
+    return False, 0
+
+
+def _time_in_range(now_local: datetime, rng: dict[str, Any] | None) -> tuple[bool, bool]:
+    """Return (matches, has_explicit_range) for a tariff time-of-day window."""
+    if not isinstance(rng, dict) or not (rng.get("from") and rng.get("to")):
+        return True, False
+    fr = rng["from"]
+    to = rng["to"]
+    if fr.get("hour") is None or to.get("hour") is None:
+        return True, False
+    cur_m = now_local.hour * 60 + now_local.minute
+    start_m = int(fr["hour"]) * 60 + int(fr.get("minute") or 0)
+    end_m = int(to["hour"]) * 60 + int(to.get("minute") or 0)
+    if end_m == 0 and int(to["hour"]) == 0 and start_m > 0:
+        end_m = 24 * 60
+    if start_m == end_m:
+        return True, True
+    if start_m < end_m:
+        return (start_m <= cur_m < end_m), True
+    # Overnight window (e.g. 22:00 -> 07:00)
+    return (cur_m >= start_m or cur_m < end_m), True
+
+
+def normalize_tariff_info(
+    raw_tariff_info: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Normalize siteTariffInfo into clean structured schedules for Home Assistant."""
+    if not raw_tariff_info:
+        return {}
+
+    network_name = raw_tariff_info.get("networkName")
+    formatted_tariffs: list[dict[str, Any]] = []
+
+    for t in raw_tariff_info.get("tariffs") or []:
+        tname = t.get("__typename") or ""
+        entry: dict[str, Any] = {
+            "kind": tname,
+            "code": t.get("code"),
+            "type": t.get("type"),
+            "description": t.get("description"),
+            "has_demand": bool(t.get("hasDemand")),
+        }
+
+        if tname == "GeneralTariff":
+            entry["flat_price_cents_per_kwh"] = _round_opt(t.get("priceKWH"), 3)
+        elif tname == "BlockTariff":
+            entry["blocks"] = [
+                {
+                    "block": b.get("block"),
+                    "price_cents_per_kwh": _round_opt(b.get("priceKWH"), 3),
+                    "threshold": b.get("threshold"),
+                }
+                for b in (t.get("blocks") or [])
+            ]
+        elif tname in ("TOUTariff", "TOETariff"):
+            season_key = "tou" if tname == "TOUTariff" else "toe"
+            windows: list[dict[str, Any]] = []
+            for s in t.get(season_key) or []:
+                s_name = s.get("season") or "allSeasons"
+                s_ranges = s.get("range")
+                for day_group in s.get("rules") or []:
+                    d_name = day_group.get("day") or "allWeek"
+                    for rule in day_group.get("rules") or []:
+                        windows.append(
+                            {
+                                "season": s_name,
+                                "season_ranges": s_ranges,
+                                "day": d_name,
+                                "period": rule.get("period") or "default",
+                                "window": _fmt_time_range(rule.get("range")),
+                                "raw_range": rule.get("range"),
+                                "price_cents_per_kwh": _round_opt(
+                                    rule.get("priceKWH"), 3
+                                ),
+                            }
+                        )
+            entry["windows"] = windows
+
+        demand_windows: list[dict[str, Any]] = []
+        for ds in t.get("demand") or []:
+            s_name = ds.get("season") or "allSeasons"
+            s_ranges = ds.get("range")
+            for day_group in ds.get("rules") or []:
+                d_name = day_group.get("day") or "allWeek"
+                for rule in day_group.get("rules") or []:
+                    demand_windows.append(
+                        {
+                            "season": s_name,
+                            "season_ranges": s_ranges,
+                            "day": d_name,
+                            "period": rule.get("period") or "peak",
+                            "window": _fmt_time_range(rule.get("range")),
+                            "raw_range": rule.get("range"),
+                            "price_cents_per_kw": _round_opt(
+                                rule.get("pricePerKW"), 3
+                            ),
+                            "unit": rule.get("unit"),
+                            "rate_period": rule.get("ratePeriod"),
+                        }
+                    )
+        if demand_windows:
+            entry["demand_windows"] = demand_windows
+
+        formatted_tariffs.append(entry)
+
+    return {
+        "network_name": network_name,
+        "tariffs": formatted_tariffs,
+    }
+
+
+def evaluate_active_tariff_now(
+    normalized_tariffs: dict[str, Any],
+    now_local: datetime,
+) -> dict[str, Any]:
+    """Evaluate active import rate, export (two-way) rate, and demand window at now_local."""
+    result: dict[str, Any] = {
+        "network_name": normalized_tariffs.get("network_name"),
+        "import_code": None,
+        "import_type": None,
+        "import_description": None,
+        "import_period": None,
+        "import_rate_cents": None,
+        "export_code": None,
+        "export_period": "none",
+        "export_rate_cents": 0.0,
+        "has_two_way_export_tariff": False,
+        "in_demand_window": False,
+        "demand_period": None,
+        "demand_rate_cents_per_kw": None,
+        "demand_unit": None,
+        "demand_rate_period": None,
+    }
+
+    for t in normalized_tariffs.get("tariffs") or []:
+        ttype = str(t.get("type") or "")
+        kind = t.get("kind")
+
+        # Check demand windows on any active primary/export tariff
+        for dw in t.get("demand_windows") or []:
+            if not _date_in_season_ranges(now_local, dw.get("season_ranges")):
+                continue
+            d_ok, _ = _day_matches(now_local, dw.get("day"))
+            if not d_ok:
+                continue
+            t_ok, _ = _time_in_range(now_local, dw.get("raw_range"))
+            if t_ok and (dw.get("price_cents_per_kw") or 0) > 0:
+                result["in_demand_window"] = True
+                result["demand_period"] = dw.get("period")
+                result["demand_rate_cents_per_kw"] = dw.get("price_cents_per_kw")
+                result["demand_unit"] = dw.get("unit")
+                result["demand_rate_period"] = dw.get("rate_period")
+
+        # Export / Time-of-Export tariff
+        if kind == "TOETariff" or ttype == "timeOfExport":
+            result["has_two_way_export_tariff"] = True
+            result["export_code"] = t.get("code")
+            best_score = -1
+            for w in t.get("windows") or []:
+                s_ranges = w.get("season_ranges")
+                if not _date_in_season_ranges(now_local, s_ranges):
+                    continue
+                d_ok, d_score = _day_matches(now_local, w.get("day"))
+                if not d_ok:
+                    continue
+                t_ok, explicit_t = _time_in_range(now_local, w.get("raw_range"))
+                if not t_ok:
+                    continue
+                s_score = 2 if s_ranges else (0 if w.get("season") == "default" else 1)
+                p_score = 0 if w.get("period") == "default" else 2
+                score = s_score * 100 + d_score * 10 + (5 if explicit_t else 0) + p_score
+                if score > best_score:
+                    best_score = score
+                    raw_rate = w.get("price_cents_per_kwh") or 0.0
+                    period = str(w.get("period") or "free")
+                    # In Amber TOE: exportCharge is a charge (negative impact on FiT), exportReward is a credit
+                    signed_rate = -abs(raw_rate) if period == "exportCharge" else raw_rate
+                    result["export_period"] = period
+                    result["export_rate_cents"] = round(signed_rate, 3)
+            if best_score < 0:
+                result["export_period"] = "free"
+                result["export_rate_cents"] = 0.0
+            continue
+
+        # Skip controlledLoad or pure feedIn when selecting primary general import tariff
+        if ttype in ("controlledLoad", "controlledLoadTimeOfUse", "feedIn", "premiumFeedIn"):
+            continue
+
+        if result["import_code"] is None:
+            result["import_code"] = t.get("code")
+            result["import_type"] = ttype or kind
+            result["import_description"] = t.get("description")
+
+            if kind == "GeneralTariff":
+                result["import_period"] = "flat"
+                result["import_rate_cents"] = t.get("flat_price_cents_per_kwh")
+            elif kind == "BlockTariff":
+                blocks = t.get("blocks") or []
+                result["import_period"] = "block_1"
+                result["import_rate_cents"] = (
+                    blocks[0].get("price_cents_per_kwh") if blocks else None
+                )
+            elif kind == "TOUTariff":
+                best_score = -1
+                for w in t.get("windows") or []:
+                    s_ranges = w.get("season_ranges")
+                    if not _date_in_season_ranges(now_local, s_ranges):
+                        continue
+                    d_ok, d_score = _day_matches(now_local, w.get("day"))
+                    if not d_ok:
+                        continue
+                    t_ok, explicit_t = _time_in_range(now_local, w.get("raw_range"))
+                    if not t_ok:
+                        continue
+                    s_score = 2 if s_ranges else (0 if w.get("season") == "default" else 1)
+                    p_score = 0 if w.get("period") == "default" else 2
+                    score = s_score * 100 + d_score * 10 + (5 if explicit_t else 0) + p_score
+                    if score > best_score:
+                        best_score = score
+                        result["import_period"] = w.get("period")
+                        result["import_rate_cents"] = w.get("price_cents_per_kwh")
+
+    return result
+
+
 class AmberSmartShiftApiClient:
     """Client for Amber Electric's private GraphQL SmartShift API."""
 
@@ -348,7 +640,7 @@ class AmberSmartShiftApiClient:
         return data
 
     async def async_get_cost_and_earnings(self, site_id: str) -> dict[str, Any]:
-        """Fetch current billing period cost breakdown (costSoFar) and weekly/monthly/lifetime earnings (valueMetrics)."""
+        """Fetch current billing period cost breakdown (costSoFar), snapshots, and earnings (valueMetrics)."""
         return await self.async_graphql(
             QUERY_COST_AND_EARNINGS,
             variables={
@@ -358,6 +650,15 @@ class AmberSmartShiftApiClient:
             },
             operation_name="SmartShiftCostAndEarnings",
         )
+
+    async def async_get_site_tariff_info(self, site_id: str) -> dict[str, Any]:
+        """Fetch DNSP network tariff schedules (General, TOU, Time-of-Export, Block, and Demand rules)."""
+        data = await self.async_graphql(
+            QUERY_SITE_TARIFF_INFO,
+            variables={"siteId": site_id},
+            operation_name="SiteTariffInfo",
+        )
+        return data.get("siteTariffInfo") or {}
 
     async def async_add_battery_override(
         self,

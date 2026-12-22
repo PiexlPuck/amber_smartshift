@@ -17,6 +17,7 @@ from .api import (
     AmberSmartShiftApiClient,
     normalize_plan_intervals,
     normalize_price_windows,
+    normalize_tariff_info,
 )
 from .cognito import CognitoAuthError
 from .const import (
@@ -31,7 +32,17 @@ from .const import (
 
 _LOGGER = logging.getLogger(__name__)
 
-FINANCIAL_CACHE_TTL_SECONDS = 900  # Poll costSoFar & valueMetrics every 15 minutes
+FINANCIAL_CACHE_TTL_SECONDS = 900  # Poll costSoFar, snapshots & valueMetrics every 15 minutes
+TARIFF_CACHE_TTL_SECONDS = 21600  # Poll siteTariffInfo every 6 hours
+
+
+def _num(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return None
 
 
 class AmberSmartShiftCoordinator(DataUpdateCoordinator[dict[str, Any]]):
@@ -51,6 +62,8 @@ class AmberSmartShiftCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.override_duration_minutes: int = DEFAULT_OVERRIDE_DURATION_MINUTES
         self._cached_financials: dict[str, Any] = {}
         self._financials_fetched_at: float = 0.0
+        self._cached_tariff_info: dict[str, Any] = {}
+        self._tariff_fetched_at: float = 0.0
 
         scan_seconds = config_entry.options.get(
             CONF_SCAN_INTERVAL,
@@ -122,6 +135,21 @@ class AmberSmartShiftCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         return (self.data or {}).get("valueMetrics") or {}
 
     @property
+    def snapshots(self) -> dict[str, Any]:
+        """Return snapshots dict (periodSummary and lifetimeSavingSummary)."""
+        return (self.data or {}).get("snapshots") or {}
+
+    @property
+    def normalized_tariffs(self) -> dict[str, Any]:
+        """Return normalized siteTariffInfo dict."""
+        return (self.data or {}).get("_normalized_tariffs") or {}
+
+    @property
+    def energy_and_price_summary(self) -> dict[str, Any]:
+        """Return aggregated Grid Sent/Received kWh totals and Average Buy/Sell prices (c/kWh)."""
+        return (self.data or {}).get("_energy_price_summary") or {}
+
+    @property
     def value_metrics_cards(self) -> dict[str, dict[str, Any]]:
         """Return latest week's metricsCards indexed by __typename."""
         weeks = self.value_metrics.get("weeks") or []
@@ -139,8 +167,242 @@ class AmberSmartShiftCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         return cards
 
     def invalidate_financial_cache(self) -> None:
-        """Force the next coordinator refresh to re-fetch costSoFar and valueMetrics."""
+        """Force the next coordinator refresh to re-fetch costSoFar, valueMetrics, and siteTariffInfo."""
         self._financials_fetched_at = 0.0
+        self._tariff_fetched_at = 0.0
+
+    def _compute_energy_and_price_summary(
+        self, raw: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Compute total power received/sent (kWh) and average buy/sell prices (c/kWh)."""
+        ss = raw.get("smartshift") or {}
+        live = ss.get("live") or {}
+        lm = live.get("liveMetrics") or {}
+        if lm.get("__typename") != "SmartShiftMetricsWithInterval":
+            lm = {}
+
+        today_import_kwh = _num(lm.get("siteImportKWh"))
+        today_export_kwh = _num(lm.get("siteExportKWh"))
+        today_import_cents = _num(lm.get("importCostsCents"))
+        today_export_cents = _num(lm.get("exportEarningsCents"))
+
+        today_avg_buy_cents = (
+            round(today_import_cents / today_import_kwh, 2)
+            if (today_import_cents is not None and today_import_kwh and today_import_kwh > 0.001)
+            else None
+        )
+        today_avg_sell_cents = (
+            round(today_export_cents / today_export_kwh, 2)
+            if (today_export_cents is not None and today_export_kwh and today_export_kwh > 0.001)
+            else None
+        )
+
+        # Parse costSoFar lineItems for current billing cycle kWh, $, and daily supply charges
+        csf = raw.get("costSoFar") or {}
+        csf_import_kwh = 0.0
+        csf_import_aud = 0.0
+        has_csf_import = False
+        csf_export_kwh = 0.0
+        csf_export_aud = 0.0
+        csf_export_rate_cents: float | None = None
+        has_csf_export = False
+        daily_supply_cents = 0.0
+        has_daily_supply = False
+
+        for cat in csf.get("categories") or []:
+            cat_tag = f"{cat.get('type') or ''} {cat.get('title') or ''}".lower()
+            for li in cat.get("lineItems") or []:
+                unit = str(li.get("unit") or "").strip().lower()
+                qty = _num(li.get("quantity"))
+                val_aud = _num(li.get("value"))
+                rate = _num(li.get("rate"))
+                li_tag = f"{cat_tag} {li.get('type') or ''} {li.get('description') or ''}".lower()
+
+                if unit == "kwh" and qty is not None:
+                    is_export = any(
+                        w in li_tag for w in ("feed", "export", "solar", "fit")
+                    )
+                    if is_export:
+                        has_csf_export = True
+                        csf_export_kwh += abs(qty)
+                        if val_aud is not None:
+                            csf_export_aud += abs(val_aud)
+                        if rate is not None and csf_export_rate_cents is None:
+                            # rate on kWh lineItems may be in c/kWh or $/kWh
+                            csf_export_rate_cents = (
+                                abs(rate) * 100.0 if abs(rate) < 2.0 else abs(rate)
+                            )
+                    else:
+                        has_csf_import = True
+                        csf_import_kwh += abs(qty)
+                        if val_aud is not None:
+                            csf_import_aud += val_aud
+                elif unit in ("day", "days"):
+                    if rate is not None:
+                        has_daily_supply = True
+                        daily_supply_cents += rate * 100.0 if abs(rate) < 10.0 else rate
+                    elif val_aud is not None and qty and qty > 0:
+                        has_daily_supply = True
+                        daily_supply_cents += (val_aud / qty) * 100.0
+
+        # Parse snapshots.periodSummary
+        snaps = raw.get("snapshots") or {}
+        snap_import_kwh = 0.0
+        snap_import_cents = 0.0
+        has_snap_import = False
+        snap_export_kwh = 0.0
+        snap_export_cents = 0.0
+        has_snap_export = False
+
+        for ps in snaps.get("periodSummary") or []:
+            ut = str(ps.get("usageType") or "").upper()
+            ukwh = _num(ps.get("usageKwh"))
+            ccents = _num(ps.get("costInCents"))
+            if ut in ("GENERAL", "CONTROLLED_LOAD") and ukwh is not None:
+                has_snap_import = True
+                snap_import_kwh += abs(ukwh)
+                if ccents is not None:
+                    snap_import_cents += ccents
+            elif ut == "FEED_IN" and ukwh is not None:
+                has_snap_export = True
+                snap_export_kwh += abs(ukwh)
+                if ccents is not None:
+                    snap_export_cents += abs(ccents)
+
+        lifetime_avg_buy = _num(
+            (snaps.get("lifetimeSavingSummary") or {}).get("averagePriceInCents")
+        )
+
+        # Parse valueMetrics cards
+        vm = raw.get("valueMetrics") or {}
+        cards: dict[str, dict[str, Any]] = {}
+        weeks = vm.get("weeks") or []
+        if weeks:
+            for card in weeks[0].get("metricsCards") or []:
+                tn = card.get("__typename")
+                if tn:
+                    if tn == "UsageMetricsCard" and tn in cards:
+                        if str(card.get("usageChannelType", "")).lower() != "general":
+                            continue
+                    cards[tn] = card
+
+        usage_card = cards.get("UsageMetricsCard") or {}
+        fit_card = cards.get("FitMetricsCard") or {}
+        sav_card = cards.get("SavingsMetricsCard") or {}
+        bill_card = cards.get("CurrentBillMetricsCard") or {}
+
+        weekly_import_kwh = _num(sav_card.get("weeklyImportKwh"))
+        if weekly_import_kwh is None:
+            weekly_import_kwh = _num(usage_card.get("weeklyUsageKwh1dp"))
+        weekly_export_kwh = _num(fit_card.get("weeklyExportsKwh"))
+
+        bill_import_kwh = (
+            round(csf_import_kwh, 3)
+            if has_csf_import
+            else (round(snap_import_kwh, 3) if has_snap_import else None)
+        )
+        bill_export_kwh = (
+            round(csf_export_kwh, 3)
+            if has_csf_export
+            else (round(snap_export_kwh, 3) if has_snap_export else None)
+        )
+
+        csf_avg_buy_cents = (
+            round((csf_import_aud * 100.0) / csf_import_kwh, 2)
+            if (has_csf_import and csf_import_kwh > 0.001 and csf_import_aud != 0)
+            else None
+        )
+        csf_avg_sell_cents = (
+            round((csf_export_aud * 100.0) / csf_export_kwh, 2)
+            if (has_csf_export and csf_export_kwh > 0.001 and csf_export_aud > 0)
+            else (
+                round(csf_export_rate_cents, 2)
+                if csf_export_rate_cents is not None
+                else None
+            )
+        )
+
+        snap_avg_buy_cents = (
+            round(snap_import_cents / snap_import_kwh, 2)
+            if (has_snap_import and snap_import_kwh > 0.001)
+            else None
+        )
+        snap_avg_sell_cents = (
+            round(snap_export_cents / snap_export_kwh, 2)
+            if (has_snap_export and snap_export_kwh > 0.001)
+            else None
+        )
+
+        bill_avg_buy = _num(bill_card.get("avgUsagePriceCentsPerKwh"))
+        weekly_avg_buy = _num(usage_card.get("weeklyAvgUsagePriceCentsPerKwh"))
+        monthly_avg_buy = _num(usage_card.get("monthlyAvgUsagePriceCentsPerKwh"))
+        quarterly_avg_buy = _num(usage_card.get("quarterlyAvgUsagePriceCentsPerKwh"))
+        half_year_avg_buy = _num(usage_card.get("halfYearAvgUsagePriceCentsPerKwh"))
+        yearly_avg_buy = _num(usage_card.get("yearAvgUsagePriceCentsPerKwh"))
+
+        weekly_avg_sell = _num(fit_card.get("weeklyAvgFitCentsPerKwh"))
+        monthly_avg_sell = _num(fit_card.get("monthlyAvgFitCentsPerKwh"))
+        quarterly_avg_sell = _num(fit_card.get("quarterlyAvgFitCentsPerKwh"))
+        half_year_avg_sell = _num(fit_card.get("halfYearAvgFitCentsPerKwh"))
+        yearly_avg_sell = _num(fit_card.get("yearAvgFitCentsPerKwh"))
+
+        primary_avg_buy = next(
+            (
+                round(x, 2)
+                for x in (
+                    bill_avg_buy,
+                    csf_avg_buy_cents,
+                    monthly_avg_buy,
+                    weekly_avg_buy,
+                    snap_avg_buy_cents,
+                    lifetime_avg_buy,
+                )
+                if x is not None
+            ),
+            None,
+        )
+        primary_avg_sell = next(
+            (
+                round(x, 2)
+                for x in (
+                    csf_avg_sell_cents,
+                    monthly_avg_sell,
+                    weekly_avg_sell,
+                    snap_avg_sell_cents,
+                )
+                if x is not None
+            ),
+            None,
+        )
+
+        return {
+            "today_import_kwh": round(today_import_kwh, 3) if today_import_kwh is not None else None,
+            "today_export_kwh": round(today_export_kwh, 3) if today_export_kwh is not None else None,
+            "today_avg_buy_cents": today_avg_buy_cents,
+            "today_avg_sell_cents": today_avg_sell_cents,
+            "bill_import_kwh": bill_import_kwh,
+            "bill_export_kwh": bill_export_kwh,
+            "snapshot_import_kwh": round(snap_import_kwh, 3) if has_snap_import else None,
+            "snapshot_export_kwh": round(snap_export_kwh, 3) if has_snap_export else None,
+            "weekly_import_kwh": round(weekly_import_kwh, 2) if weekly_import_kwh is not None else None,
+            "weekly_export_kwh": round(weekly_export_kwh, 2) if weekly_export_kwh is not None else None,
+            "primary_avg_buy_cents": primary_avg_buy,
+            "primary_avg_sell_cents": primary_avg_sell,
+            "bill_avg_buy_cents": round(bill_avg_buy, 2) if bill_avg_buy is not None else csf_avg_buy_cents,
+            "bill_avg_sell_cents": csf_avg_sell_cents,
+            "weekly_avg_buy_cents": round(weekly_avg_buy, 2) if weekly_avg_buy is not None else None,
+            "monthly_avg_buy_cents": round(monthly_avg_buy, 2) if monthly_avg_buy is not None else None,
+            "quarterly_avg_buy_cents": round(quarterly_avg_buy, 2) if quarterly_avg_buy is not None else None,
+            "half_year_avg_buy_cents": round(half_year_avg_buy, 2) if half_year_avg_buy is not None else None,
+            "yearly_avg_buy_cents": round(yearly_avg_buy, 2) if yearly_avg_buy is not None else None,
+            "lifetime_avg_buy_cents": round(lifetime_avg_buy, 2) if lifetime_avg_buy is not None else None,
+            "weekly_avg_sell_cents": round(weekly_avg_sell, 2) if weekly_avg_sell is not None else None,
+            "monthly_avg_sell_cents": round(monthly_avg_sell, 2) if monthly_avg_sell is not None else None,
+            "quarterly_avg_sell_cents": round(quarterly_avg_sell, 2) if quarterly_avg_sell is not None else None,
+            "half_year_avg_sell_cents": round(half_year_avg_sell, 2) if half_year_avg_sell is not None else None,
+            "yearly_avg_sell_cents": round(yearly_avg_sell, 2) if yearly_avg_sell is not None else None,
+            "daily_supply_charge_cents": round(daily_supply_cents, 2) if has_daily_supply else None,
+        }
 
     @property
     def plan(self) -> dict[str, Any]:
@@ -251,6 +513,27 @@ class AmberSmartShiftCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self._cached_financials:
             raw["costSoFar"] = self._cached_financials.get("costSoFar")
             raw["valueMetrics"] = self._cached_financials.get("valueMetrics")
+            raw["snapshots"] = self._cached_financials.get("snapshots")
+
+        if (
+            not self._cached_tariff_info
+            or (now_mono - self._tariff_fetched_at) >= TARIFF_CACHE_TTL_SECONDS
+        ):
+            try:
+                tinfo = await self.api.async_get_site_tariff_info(self.site_id)
+                if tinfo:
+                    self._cached_tariff_info = normalize_tariff_info(tinfo)
+                    self._tariff_fetched_at = now_mono
+            except Exception as err:
+                _LOGGER.debug(
+                    "Non-fatal error fetching Amber siteTariffInfo (using cache): %s",
+                    err,
+                )
+
+        if self._cached_tariff_info:
+            raw["_normalized_tariffs"] = self._cached_tariff_info
+
+        raw["_energy_price_summary"] = self._compute_energy_and_price_summary(raw)
 
         return raw
 

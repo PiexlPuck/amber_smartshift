@@ -20,6 +20,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util import dt as dt_util
 
+from .api import evaluate_active_tariff_now
 from .const import DOMAIN
 from .coordinator import AmberSmartShiftCoordinator
 
@@ -375,12 +376,15 @@ TELEMETRY_AND_FINANCIAL_SENSORS: tuple[SmartShiftSensorDescription, ...] = (
         native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
         device_class=SensorDeviceClass.ENERGY,
         state_class=SensorStateClass.TOTAL_INCREASING,
-        icon="mdi:meter-electric",
-        value_fn=lambda c: (
-            round(v, 3)
-            if (v := _to_float(c.live_metrics.get("siteImportKWh"))) is not None
-            else None
-        ),
+        icon="mdi:transmission-tower-import",
+        value_fn=lambda c: c.energy_and_price_summary.get("today_import_kwh"),
+        attrs_fn=lambda c: {
+            "today_avg_buy_cents_per_kwh": c.energy_and_price_summary.get(
+                "today_avg_buy_cents"
+            ),
+            "grid_to_load_kwh": _to_float(c.live_metrics.get("gridToFixedLoad")),
+            "grid_to_battery_kwh": _to_float(c.live_metrics.get("gridToBattery")),
+        },
     ),
     SmartShiftSensorDescription(
         key="today_grid_export",
@@ -388,12 +392,191 @@ TELEMETRY_AND_FINANCIAL_SENSORS: tuple[SmartShiftSensorDescription, ...] = (
         native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
         device_class=SensorDeviceClass.ENERGY,
         state_class=SensorStateClass.TOTAL_INCREASING,
+        icon="mdi:transmission-tower-export",
+        value_fn=lambda c: c.energy_and_price_summary.get("today_export_kwh"),
+        attrs_fn=lambda c: {
+            "today_avg_sell_cents_per_kwh": c.energy_and_price_summary.get(
+                "today_avg_sell_cents"
+            ),
+            "battery_to_grid_kwh": _to_float(c.live_metrics.get("batteryToGrid")),
+            "solar_to_grid_kwh": _to_float(c.live_metrics.get("solarToGrid")),
+        },
+    ),
+    SmartShiftSensorDescription(
+        key="bill_period_grid_import",
+        name="Bill Period Grid Import",
+        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+        device_class=SensorDeviceClass.ENERGY,
+        state_class=SensorStateClass.TOTAL,
+        icon="mdi:meter-electric",
+        value_fn=lambda c: c.energy_and_price_summary.get("bill_import_kwh"),
+        attrs_fn=lambda c: {
+            "period_from": c.cost_so_far.get("from"),
+            "period_to": c.cost_so_far.get("to"),
+            "today_import_kwh": c.energy_and_price_summary.get("today_import_kwh"),
+            "weekly_import_kwh": c.energy_and_price_summary.get("weekly_import_kwh"),
+            "snapshot_period_import_kwh": c.energy_and_price_summary.get(
+                "snapshot_import_kwh"
+            ),
+        },
+    ),
+    SmartShiftSensorDescription(
+        key="bill_period_grid_export",
+        name="Bill Period Grid Export",
+        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+        device_class=SensorDeviceClass.ENERGY,
+        state_class=SensorStateClass.TOTAL,
         icon="mdi:solar-power-variant",
-        value_fn=lambda c: (
-            round(v, 3)
-            if (v := _to_float(c.live_metrics.get("siteExportKWh"))) is not None
-            else None
-        ),
+        value_fn=lambda c: c.energy_and_price_summary.get("bill_export_kwh"),
+        attrs_fn=lambda c: {
+            "period_from": c.cost_so_far.get("from"),
+            "period_to": c.cost_so_far.get("to"),
+            "today_export_kwh": c.energy_and_price_summary.get("today_export_kwh"),
+            "weekly_export_kwh": c.energy_and_price_summary.get("weekly_export_kwh"),
+            "snapshot_period_export_kwh": c.energy_and_price_summary.get(
+                "snapshot_export_kwh"
+            ),
+        },
+    ),
+    # --- Average Buy & Average Sell Prices (c/kWh) ---
+    SmartShiftSensorDescription(
+        key="today_average_buy_price",
+        name="Today Average Buy Price",
+        native_unit_of_measurement="c/kWh",
+        state_class=SensorStateClass.MEASUREMENT,
+        icon="mdi:cart-arrow-down",
+        value_fn=lambda c: c.energy_and_price_summary.get("today_avg_buy_cents"),
+        attrs_fn=lambda c: {
+            "today_import_kwh": c.energy_and_price_summary.get("today_import_kwh"),
+            "today_import_cost_aud": _cents_to_aud(
+                c.live_metrics.get("importCostsCents")
+            ),
+        },
+    ),
+    SmartShiftSensorDescription(
+        key="today_average_sell_price",
+        name="Today Average Sell Price",
+        native_unit_of_measurement="c/kWh",
+        state_class=SensorStateClass.MEASUREMENT,
+        icon="mdi:cart-arrow-up",
+        value_fn=lambda c: c.energy_and_price_summary.get("today_avg_sell_cents"),
+        attrs_fn=lambda c: {
+            "today_export_kwh": c.energy_and_price_summary.get("today_export_kwh"),
+            "today_export_earnings_aud": _cents_to_aud(
+                c.live_metrics.get("exportEarningsCents")
+            ),
+        },
+    ),
+    SmartShiftSensorDescription(
+        key="average_buy_price",
+        name="Average Buy Price",
+        native_unit_of_measurement="c/kWh",
+        state_class=SensorStateClass.MEASUREMENT,
+        icon="mdi:chart-line",
+        value_fn=lambda c: c.energy_and_price_summary.get("primary_avg_buy_cents"),
+        attrs_fn=lambda c: {
+            "bill_period_avg_cents_per_kwh": c.energy_and_price_summary.get(
+                "bill_avg_buy_cents"
+            ),
+            "today_avg_cents_per_kwh": c.energy_and_price_summary.get(
+                "today_avg_buy_cents"
+            ),
+            "weekly_avg_cents_per_kwh": c.energy_and_price_summary.get(
+                "weekly_avg_buy_cents"
+            ),
+            "monthly_avg_cents_per_kwh": c.energy_and_price_summary.get(
+                "monthly_avg_buy_cents"
+            ),
+            "quarterly_avg_cents_per_kwh": c.energy_and_price_summary.get(
+                "quarterly_avg_buy_cents"
+            ),
+            "half_year_avg_cents_per_kwh": c.energy_and_price_summary.get(
+                "half_year_avg_buy_cents"
+            ),
+            "yearly_avg_cents_per_kwh": c.energy_and_price_summary.get(
+                "yearly_avg_buy_cents"
+            ),
+            "lifetime_avg_cents_per_kwh": c.energy_and_price_summary.get(
+                "lifetime_avg_buy_cents"
+            ),
+        },
+    ),
+    SmartShiftSensorDescription(
+        key="average_sell_price",
+        name="Average Sell Price",
+        native_unit_of_measurement="c/kWh",
+        state_class=SensorStateClass.MEASUREMENT,
+        icon="mdi:chart-areaspline",
+        value_fn=lambda c: c.energy_and_price_summary.get("primary_avg_sell_cents"),
+        attrs_fn=lambda c: {
+            "bill_period_avg_cents_per_kwh": c.energy_and_price_summary.get(
+                "bill_avg_sell_cents"
+            ),
+            "today_avg_cents_per_kwh": c.energy_and_price_summary.get(
+                "today_avg_sell_cents"
+            ),
+            "weekly_avg_cents_per_kwh": c.energy_and_price_summary.get(
+                "weekly_avg_sell_cents"
+            ),
+            "monthly_avg_cents_per_kwh": c.energy_and_price_summary.get(
+                "monthly_avg_sell_cents"
+            ),
+            "quarterly_avg_cents_per_kwh": c.energy_and_price_summary.get(
+                "quarterly_avg_sell_cents"
+            ),
+            "half_year_avg_cents_per_kwh": c.energy_and_price_summary.get(
+                "half_year_avg_sell_cents"
+            ),
+            "yearly_avg_cents_per_kwh": c.energy_and_price_summary.get(
+                "yearly_avg_sell_cents"
+            ),
+        },
+    ),
+    # --- Active DNSP Network Tariff Pricing (c/kWh) ---
+    SmartShiftSensorDescription(
+        key="active_import_network_tariff",
+        name="Active Import Network Tariff",
+        native_unit_of_measurement="c/kWh",
+        state_class=SensorStateClass.MEASUREMENT,
+        icon="mdi:TIMETABLE".lower(),
+        value_fn=lambda c: evaluate_active_tariff_now(
+            c.normalized_tariffs, dt_util.now()
+        ).get("import_rate_cents"),
+        attrs_fn=lambda c: (
+            lambda ev: {
+                "network_name": ev.get("network_name"),
+                "tariff_code": ev.get("import_code"),
+                "tariff_type": ev.get("import_type"),
+                "description": ev.get("import_description"),
+                "active_period": ev.get("import_period"),
+                "in_demand_window": ev.get("in_demand_window"),
+                "demand_period": ev.get("demand_period"),
+                "demand_rate_cents_per_kw": ev.get("demand_rate_cents_per_kw"),
+                "demand_unit": ev.get("demand_unit"),
+                "demand_rate_period": ev.get("demand_rate_period"),
+                "daily_supply_charge_cents": c.energy_and_price_summary.get(
+                    "daily_supply_charge_cents"
+                ),
+            }
+        )(evaluate_active_tariff_now(c.normalized_tariffs, dt_util.now())),
+    ),
+    SmartShiftSensorDescription(
+        key="active_export_network_tariff",
+        name="Active Export Network Tariff",
+        native_unit_of_measurement="c/kWh",
+        state_class=SensorStateClass.MEASUREMENT,
+        icon="mdi:solar-panel-large",
+        value_fn=lambda c: evaluate_active_tariff_now(
+            c.normalized_tariffs, dt_util.now()
+        ).get("export_rate_cents"),
+        attrs_fn=lambda c: (
+            lambda ev: {
+                "network_name": ev.get("network_name"),
+                "has_two_way_export_tariff": ev.get("has_two_way_export_tariff"),
+                "tariff_code": ev.get("export_code"),
+                "active_period": ev.get("export_period"),
+            }
+        )(evaluate_active_tariff_now(c.normalized_tariffs, dt_util.now())),
     ),
     # --- Weekly, Monthly & Lifetime SmartShift Earnings & Bill Forecast (from valueMetrics) ---
     SmartShiftSensorDescription(
@@ -547,6 +730,7 @@ async def async_setup_entry(
         SmartShiftPowerStateSensor(coordinator),
         SmartShiftActiveOverrideSensor(coordinator),
         SmartShiftBillCostSoFarSensor(coordinator),
+        SmartShiftNetworkTariffSensor(coordinator),
     ]
     entities.extend(
         SmartShiftDeclarativeSensor(coordinator, desc)
@@ -876,6 +1060,71 @@ class SmartShiftBillCostSoFarSensor(SmartShiftBaseSensor):
             ),
             "most_recent_bill_period": recent_bill.get("latestCompleteBillingPeriod"),
             "categories": categories_out,
+        }
+
+
+class SmartShiftNetworkTariffSensor(SmartShiftBaseSensor):
+    """Sensor exposing the site's DNSP network tariff codes and full TOU/TOE/Block/Demand rate schedules."""
+
+    _attr_name = "Network Tariff Schedule"
+    _attr_icon = "mdi:file-document-outline"
+
+    def __init__(self, coordinator: AmberSmartShiftCoordinator) -> None:
+        super().__init__(coordinator, "network_tariff")
+
+    @property
+    def native_value(self) -> str:
+        nt = self.coordinator.normalized_tariffs
+        net = nt.get("network_name")
+        codes = [
+            str(t["code"])
+            for t in (nt.get("tariffs") or [])
+            if t.get("code")
+        ]
+        if net and codes:
+            return f"{net} — {', '.join(codes)}"
+        if net:
+            return str(net)
+        if codes:
+            return ", ".join(codes)
+        return "unknown"
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        nt = self.coordinator.normalized_tariffs
+        clean_tariffs: list[dict[str, Any]] = []
+        for t in nt.get("tariffs") or []:
+            item = {
+                k: v
+                for k, v in t.items()
+                if k not in ("windows", "demand_windows")
+            }
+            if "windows" in t:
+                item["windows"] = [
+                    {
+                        wk: wv
+                        for wk, wv in w.items()
+                        if wk not in ("raw_range", "season_ranges")
+                    }
+                    for w in t["windows"]
+                ]
+            if "demand_windows" in t:
+                item["demand_windows"] = [
+                    {
+                        dk: dv
+                        for dk, dv in dw.items()
+                        if dk not in ("raw_range", "season_ranges")
+                    }
+                    for dw in t["demand_windows"]
+                ]
+            clean_tariffs.append(item)
+
+        return {
+            "network_name": nt.get("network_name"),
+            "daily_supply_charge_cents": self.coordinator.energy_and_price_summary.get(
+                "daily_supply_charge_cents"
+            ),
+            "tariffs": clean_tariffs,
         }
 
 

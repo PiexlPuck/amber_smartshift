@@ -31,8 +31,12 @@ Custom Home Assistant integration (`amber_smartshift`) for **viewing Amber Elect
 * **Live Behind-the-Meter Telemetry:**
   * Battery SoC (`%`), Stored Energy (`Wh`), Battery Power (`W`), Solar Power (`W`), Household Load (`W`), Grid Power (`W`), Live Import & Feed-In Prices (`c/kWh`), Renewables (`%`), Operating State, and Active Override status (including live cost/earnings accumulated during an active override).
 * **Cost, Earnings & Bill Preview Sensors (`AUD` & `kWh`):**
-  * **Today (Live, every 60s):** `Today Net Earnings` (`AUD`), `Today Import Cost` (`AUD`), `Today Export Earnings` (`AUD`), `Today Grid Import` (`kWh`), and `Today Grid Export` (`kWh`, with full solar/battery/load/grid kWh flow attributes).
-  * **Billing Cycle & SmartShift Value (every 15m):** `Bill Period Cost So Far` (`AUD`, with full line-item category breakdown in attributes), `Forecast Bill This Period` (`AUD`), `Weekly Export Earnings` (`AUD`), `Monthly Export Earnings` (`AUD`), `Weekly SmartShift Savings` (`AUD`), and `Lifetime SmartShift Value` (`AUD`).
+  * **Today (Live, every 60s):** `Today Net Earnings` (`AUD`), `Today Import Cost` (`AUD`), `Today Export Earnings` (`AUD`), `Today Grid Import` (`kWh`), `Today Grid Export` (`kWh`), `Today Average Buy Price` (`c/kWh`), and `Today Average Sell Price` (`c/kWh`).
+  * **Billing Cycle & Multi-Period Totals / Averages (every 15m):** `Bill Period Grid Import` (`kWh` received from grid), `Bill Period Grid Export` (`kWh` sent to grid), `Average Buy Price` (`c/kWh` — with bill-period, weekly, monthly, quarterly, half-year, yearly, and lifetime averages in attributes), `Average Sell Price` (`c/kWh` — with bill-period, weekly, monthly, quarterly, half-year, and yearly feed-in averages in attributes), `Bill Period Cost So Far` (`AUD`), `Forecast Bill This Period` (`AUD`), `Weekly Export Earnings` (`AUD`), `Monthly Export Earnings` (`AUD`), `Weekly SmartShift Savings` (`AUD`), and `Lifetime SmartShift Value` (`AUD`).
+* **DNSP Network Tariff Pricing (`siteTariffInfo`):**
+  * `sensor.<site>_active_import_network_tariff` (`c/kWh`) — Live time-of-day DNSP network tariff rate (`peak`, `shoulder`, `offPeak`, `solarSponge`, or `flat`), plus `in_demand_window`, active demand charge rate (`c/kW`), and daily supply charge (`c/day`).
+  * `sensor.<site>_active_export_network_tariff` (`c/kWh`) — Live Two-Way / Time-of-Export (`TOETariff`) network solar export charge or export reward (`c/kWh`).
+  * `sensor.<site>_network_tariff_schedule` — Full DNSP network name, tariff codes, and complete TOU / Time-of-Export / Block / Demand window tables in attributes.
 * **Full SmartShift Controls:**
   * **Switches:** `SmartShift Automation` (on/off) and `Solar Curtailment` (on/off, when supported).
   * **Selects:** `Battery Control Mode` (`Auto (SmartShift)`, `Charge`, `Discharge (Dispatch)`, `Preserve Charge`, `Self-Consume`) and `SmartShift Aggressiveness` (`patient` / `balanced` / `active` or `conservative` / `balanced` / `aggressive`).
@@ -206,7 +210,28 @@ content: >
   {% endfor %}
 ```
 
-### 4. Example Home Assistant Automation (Preserve Battery While EV Charges)
+### 4. Grid Energy Totals, Average Buy/Sell Prices & Network Tariff Card (Markdown)
+
+```yaml
+type: markdown
+title: Grid Energy, Avg Prices & Network Tariff
+content: >
+  **Network Tariff:** {{ states('sensor.amber_smartshift_my_home_network_tariff_schedule') }}
+  · **Now:** `{{ state_attr('sensor.amber_smartshift_my_home_active_import_network_tariff', 'active_period') }}`
+  ({{ states('sensor.amber_smartshift_my_home_active_import_network_tariff') }} c/kWh{% if state_attr('sensor.amber_smartshift_my_home_active_import_network_tariff', 'in_demand_window') %}, ⚠️ **Demand Window Active**{% endif %})
+  {% if state_attr('sensor.amber_smartshift_my_home_active_export_network_tariff', 'has_two_way_export_tariff') %}
+  · **2-Way Export Tariff:** `{{ state_attr('sensor.amber_smartshift_my_home_active_export_network_tariff', 'active_period') }}` ({{ states('sensor.amber_smartshift_my_home_active_export_network_tariff') }} c/kWh)
+  {% endif %}
+
+  | Metric | Today | Bill Period | Weekly / Monthly Avg |
+  | :--- | :---: | :---: | :---: |
+  | **Power Received (Import)** | {{ states('sensor.amber_smartshift_my_home_today_grid_import') }} kWh | {{ states('sensor.amber_smartshift_my_home_bill_period_grid_import') }} kWh | {{ state_attr('sensor.amber_smartshift_my_home_bill_period_grid_import', 'weekly_import_kwh') or '-' }} kWh/wk |
+  | **Power Sent (Export)** | {{ states('sensor.amber_smartshift_my_home_today_grid_export') }} kWh | {{ states('sensor.amber_smartshift_my_home_bill_period_grid_export') }} kWh | {{ state_attr('sensor.amber_smartshift_my_home_bill_period_grid_export', 'weekly_export_kwh') or '-' }} kWh/wk |
+  | **Average Buy Price** | {{ states('sensor.amber_smartshift_my_home_today_average_buy_price') }} c/kWh | {{ states('sensor.amber_smartshift_my_home_average_buy_price') }} c/kWh | {{ state_attr('sensor.amber_smartshift_my_home_average_buy_price', 'weekly_avg_cents_per_kwh') or '-' }}c / {{ state_attr('sensor.amber_smartshift_my_home_average_buy_price', 'monthly_avg_cents_per_kwh') or '-' }}c |
+  | **Average Sell Price** | {{ states('sensor.amber_smartshift_my_home_today_average_sell_price') }} c/kWh | {{ states('sensor.amber_smartshift_my_home_average_sell_price') }} c/kWh | {{ state_attr('sensor.amber_smartshift_my_home_average_sell_price', 'weekly_avg_cents_per_kwh') or '-' }}c / {{ state_attr('sensor.amber_smartshift_my_home_average_sell_price', 'monthly_avg_cents_per_kwh') or '-' }}c |
+```
+
+### 5. Example Home Assistant Automation (Preserve Battery While EV Charges)
 
 ```yaml
 alias: "Preserve Home Battery When EV Starts Charging"

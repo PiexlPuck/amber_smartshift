@@ -196,9 +196,15 @@ async def _run() -> None:
         site_id = args.site_id or sites[0]["siteId"]
         state = await api.async_get_smartshift_state(site_id)
         financials = await api.async_get_cost_and_earnings(site_id)
+        tariff_raw = await api.async_get_site_tariff_info(site_id)
 
         if args.raw_json:
-            print(json.dumps({"state": state, "financials": financials}, indent=2))
+            print(
+                json.dumps(
+                    {"state": state, "financials": financials, "tariffs": tariff_raw},
+                    indent=2,
+                )
+            )
             return
 
         cfg = state.get("smartshiftBatteryStrategyConfig") or {}
@@ -239,9 +245,13 @@ async def _run() -> None:
             net_aud = (lm.get("totalEarningsCents") or 0) / 100.0
             imp_aud = (lm.get("importCostsCents") or 0) / 100.0
             exp_aud = (lm.get("exportEarningsCents") or 0) / 100.0
+            imp_kwh = lm.get("siteImportKWh") or 0
+            exp_kwh = lm.get("siteExportKWh") or 0
+            avg_buy = f"{(lm.get('importCostsCents') or 0) / imp_kwh:.2f}c" if imp_kwh > 0.001 else "n/a"
+            avg_sell = f"{(lm.get('exportEarningsCents') or 0) / exp_kwh:.2f}c" if exp_kwh > 0.001 else "n/a"
             print(
-                f"  Today Financials : Net=${net_aud:.2f} | Import Cost=${imp_aud:.2f} "
-                f"({lm.get('siteImportKWh')} kWh) | Export Earnings=${exp_aud:.2f} ({lm.get('siteExportKWh')} kWh)"
+                f"  Today Financials : Net=${net_aud:.2f} | Received={imp_kwh} kWh (${imp_aud:.2f}, Avg Buy {avg_buy}) | "
+                f"Sent={exp_kwh} kWh (${exp_aud:.2f}, Avg Sell {avg_sell})"
             )
         print(f"  Active Override  : {eff if eff else 'None (Auto)'}")
 
@@ -327,6 +337,20 @@ async def _run() -> None:
                 f"\n=== Price Timelines ===\n"
                 f"  Grid Import (GENERAL): {len(gen_30)} x 30m intervals, {len(gen_5)} x 5m intervals\n"
                 f"  Solar/Battery (FEED_IN): {len(fit_30)} x 30m intervals"
+            )
+
+        if tariff_raw:
+            from datetime import datetime as _dt
+
+            norm_t = api_mod.normalize_tariff_info(tariff_raw)
+            active_t = api_mod.evaluate_active_tariff_now(norm_t, _dt.now().astimezone())
+            print(
+                f"\n=== Network Tariffs ({norm_t.get('network_name')}) ===\n"
+                f"  Active Import Now: {active_t.get('import_code')} [{active_t.get('import_period')}] = "
+                f"{active_t.get('import_rate_cents')} c/kWh "
+                f"(Demand window active: {active_t.get('in_demand_window')})\n"
+                f"  Active Export Now: {active_t.get('export_code') or 'Standard'} [{active_t.get('export_period')}] = "
+                f"{active_t.get('export_rate_cents')} c/kWh"
             )
 
         if args.override:

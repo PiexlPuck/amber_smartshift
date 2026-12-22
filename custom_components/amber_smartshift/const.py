@@ -456,11 +456,17 @@ query SmartShiftCostAndEarnings($siteId: String, $weekLimit: Int!, $weekOffset: 
           weeklyExportsKwh
           weeklyAvgFitCentsPerKwh
           monthlyAvgFitCentsPerKwh
+          quarterlyAvgFitCentsPerKwh
+          halfYearAvgFitCentsPerKwh
+          yearAvgFitCentsPerKwh
         }
         ... on UsageMetricsCard {
           usageChannelType
           weeklyAvgUsagePriceCentsPerKwh
           monthlyAvgUsagePriceCentsPerKwh
+          quarterlyAvgUsagePriceCentsPerKwh
+          halfYearAvgUsagePriceCentsPerKwh
+          yearAvgUsagePriceCentsPerKwh
           weeklyUsageKwh1dp
         }
         ... on CurrentBillMetricsCard {
@@ -474,6 +480,163 @@ query SmartShiftCostAndEarnings($siteId: String, $weekLimit: Int!, $weekOffset: 
           monthlyBillDollar
           latestCompleteBillingPeriod
           quarterlyAvgBillDollar
+        }
+      }
+    }
+  }
+  snapshots(siteId: $siteId) {
+    lifetimeSavingSummary {
+      averagePriceInCents
+    }
+    periodSummary {
+      usageType
+      usageKwh
+      costInCents
+      renewablePercentage
+    }
+  }
+}
+"""
+
+QUERY_SITE_TARIFF_INFO = """
+query SiteTariffInfo($siteId: String!) {
+  siteTariffInfo(siteId: $siteId) {
+    networkName
+    tariffs {
+      __typename
+      ... on GeneralTariff {
+        code
+        type
+        priceKWH
+        description
+        hasDemand
+        demand {
+          ...DemandFields
+        }
+      }
+      ... on TOETariff {
+        code
+        type
+        description
+        hasDemand
+        demand {
+          ...DemandFields
+        }
+        toe {
+          season
+          range {
+            from {
+              day
+              month
+            }
+            to {
+              day
+              month
+            }
+          }
+          rules {
+            day
+            rules {
+              period
+              priceKWH
+              range {
+                from {
+                  hour
+                  minute
+                }
+                to {
+                  hour
+                  minute
+                }
+              }
+            }
+          }
+        }
+      }
+      ... on TOUTariff {
+        code
+        type
+        description
+        hasDemand
+        demand {
+          ...DemandFields
+        }
+        tou {
+          season
+          range {
+            from {
+              day
+              month
+            }
+            to {
+              day
+              month
+            }
+          }
+          rules {
+            day
+            rules {
+              period
+              priceKWH
+              range {
+                from {
+                  hour
+                  minute
+                }
+                to {
+                  hour
+                  minute
+                }
+              }
+            }
+          }
+        }
+      }
+      ... on BlockTariff {
+        code
+        type
+        description
+        hasDemand
+        demand {
+          ...DemandFields
+        }
+        blocks {
+          block
+          priceKWH
+          threshold
+        }
+      }
+    }
+  }
+}
+
+fragment DemandFields on DemandSeason {
+  season
+  range {
+    from {
+      day
+      month
+    }
+    to {
+      day
+      month
+    }
+  }
+  rules {
+    day
+    rules {
+      period
+      pricePerKW
+      ratePeriod
+      unit
+      range {
+        from {
+          hour
+          minute
+        }
+        to {
+          hour
+          minute
         }
       }
     }
