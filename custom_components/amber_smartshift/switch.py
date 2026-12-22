@@ -23,7 +23,8 @@ async def async_setup_entry(
     coordinator: AmberSmartShiftCoordinator = hass.data[DOMAIN][entry.entry_id]
     entities: list[SwitchEntity] = [SmartShiftAutomationSwitch(coordinator)]
 
-    curtail = coordinator.user_settings.get("solarCurtailment") or {}
+    raw_curtail = coordinator.user_settings.get("solarCurtailment")
+    curtail = raw_curtail if isinstance(raw_curtail, dict) else {}
     if curtail.get("supported"):
         entities.append(SmartShiftSolarCurtailmentSwitch(coordinator))
 
@@ -93,12 +94,14 @@ class SmartShiftSolarCurtailmentSwitch(
 
     @property
     def is_on(self) -> bool:
-        curtail = self.coordinator.user_settings.get("solarCurtailment") or {}
+        raw_curtail = self.coordinator.user_settings.get("solarCurtailment")
+        curtail = raw_curtail if isinstance(raw_curtail, dict) else {}
         return bool(curtail.get("enabled"))
 
     @property
     def available(self) -> bool:
-        curtail = self.coordinator.user_settings.get("solarCurtailment") or {}
+        raw_curtail = self.coordinator.user_settings.get("solarCurtailment")
+        curtail = raw_curtail if isinstance(raw_curtail, dict) else {}
         return (
             super().available
             and bool(curtail.get("supported"))

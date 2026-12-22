@@ -85,9 +85,9 @@ class SmartShiftReserveLevelNumber(
         if self._is_migrated:
             val = self.coordinator.automation_settings.get("homeReserveLevelPercent")
             return float(val) if val is not None else None
-        batt = (self.coordinator.user_settings.get("battery") or {}).get(
-            "minReserveLevel"
-        ) or {}
+        raw_batt = self.coordinator.user_settings.get("battery")
+        raw_min = raw_batt.get("minReserveLevel") if isinstance(raw_batt, dict) else None
+        batt = raw_min if isinstance(raw_min, dict) else {}
         val = batt.get("value")
         return float(val) if val is not None else None
 
@@ -101,8 +101,14 @@ class SmartShiftReserveLevelNumber(
                     "entityId": item["entityId"],
                     "valuePercent": int(item["valuePercent"]),
                 }
-                for item in (auto.get("outageReserveLevels") or [])
-                if item.get("entityId") is not None
+                for item in (
+                    auto.get("outageReserveLevels")
+                    if isinstance(auto.get("outageReserveLevels"), list)
+                    else []
+                )
+                if isinstance(item, dict)
+                and item.get("entityId") is not None
+                and item.get("valuePercent") is not None
             ]
             await self.coordinator.api.async_set_automation_settings(
                 site_id=self.coordinator.site_id,

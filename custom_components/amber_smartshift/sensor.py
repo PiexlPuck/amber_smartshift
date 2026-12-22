@@ -648,8 +648,10 @@ TELEMETRY_AND_FINANCIAL_SENSORS: tuple[SmartShiftSensorDescription, ...] = (
                 )
             ),
             "period_label": (
-                (c.value_metrics.get("weeks") or [{}])[0].get("periodLabel")
-                if c.value_metrics.get("weeks")
+                weeks[0].get("periodLabel")
+                if (weeks := c.value_metrics.get("weeks"))
+                and isinstance(weeks, list)
+                and isinstance(weeks[0], dict)
                 else None
             ),
         },
@@ -779,7 +781,8 @@ class SmartShiftPlanSensor(SmartShiftBaseSensor):
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
         plan = self.coordinator.plan
-        fdata = plan.get("forecastData") or {}
+        raw_fdata = plan.get("forecastData")
+        fdata = raw_fdata if isinstance(raw_fdata, dict) else {}
         forecast = self.coordinator.normalized_forecast_plan
         past = self.coordinator.normalized_past_plan
         recent_past = past[-6:]
@@ -906,11 +909,14 @@ class SmartShiftNextActionTimeSensor(SmartShiftBaseSensor):
         for ev in extract_planned_events(self.coordinator.normalized_forecast_plan):
             end_dt = dt_util.parse_datetime(str(ev["end"])) if ev.get("end") else None
             if end_dt is None or end_dt > now:
-                return (
+                start_dt = (
                     dt_util.parse_datetime(str(ev["start"]))
                     if ev.get("start")
                     else None
                 )
+                if start_dt and start_dt.tzinfo is None:
+                    start_dt = start_dt.replace(tzinfo=dt_util.UTC)
+                return start_dt
         return None
 
 
@@ -1025,7 +1031,11 @@ class SmartShiftBillCostSoFarSensor(SmartShiftBaseSensor):
         )
 
         categories_out: list[dict[str, Any]] = []
-        for cat in csf.get("categories") or []:
+        raw_cats = csf.get("categories")
+        for cat in (raw_cats if isinstance(raw_cats, list) else []):
+            if not isinstance(cat, dict):
+                continue
+            raw_items = cat.get("lineItems")
             categories_out.append(
                 {
                     "title": cat.get("title"),
@@ -1040,7 +1050,8 @@ class SmartShiftBillCostSoFarSensor(SmartShiftBaseSensor):
                             "rate": _to_float(li.get("rate")),
                             "value_aud": _dollars_to_aud(li.get("value")),
                         }
-                        for li in (cat.get("lineItems") or [])
+                        for li in (raw_items if isinstance(raw_items, list) else [])
+                        if isinstance(li, dict)
                     ],
                 }
             )
@@ -1076,10 +1087,11 @@ class SmartShiftNetworkTariffSensor(SmartShiftBaseSensor):
     def native_value(self) -> str:
         nt = self.coordinator.normalized_tariffs
         net = nt.get("network_name")
+        raw_tariffs = nt.get("tariffs")
         codes = [
             str(t["code"])
-            for t in (nt.get("tariffs") or [])
-            if t.get("code")
+            for t in (raw_tariffs if isinstance(raw_tariffs, list) else [])
+            if isinstance(t, dict) and t.get("code")
         ]
         if net and codes:
             return f"{net} — {', '.join(codes)}"
@@ -1093,13 +1105,16 @@ class SmartShiftNetworkTariffSensor(SmartShiftBaseSensor):
     def extra_state_attributes(self) -> dict[str, Any]:
         nt = self.coordinator.normalized_tariffs
         clean_tariffs: list[dict[str, Any]] = []
-        for t in nt.get("tariffs") or []:
+        raw_tariffs = nt.get("tariffs")
+        for t in (raw_tariffs if isinstance(raw_tariffs, list) else []):
+            if not isinstance(t, dict):
+                continue
             item = {
                 k: v
                 for k, v in t.items()
                 if k not in ("windows", "demand_windows")
             }
-            if "windows" in t:
+            if isinstance(t.get("windows"), list):
                 item["windows"] = [
                     {
                         wk: wv
@@ -1107,8 +1122,9 @@ class SmartShiftNetworkTariffSensor(SmartShiftBaseSensor):
                         if wk not in ("raw_range", "season_ranges")
                     }
                     for w in t["windows"]
+                    if isinstance(w, dict)
                 ]
-            if "demand_windows" in t:
+            if isinstance(t.get("demand_windows"), list):
                 item["demand_windows"] = [
                     {
                         dk: dv
@@ -1116,6 +1132,7 @@ class SmartShiftNetworkTariffSensor(SmartShiftBaseSensor):
                         if dk not in ("raw_range", "season_ranges")
                     }
                     for dw in t["demand_windows"]
+                    if isinstance(dw, dict)
                 ]
             clean_tariffs.append(item)
 

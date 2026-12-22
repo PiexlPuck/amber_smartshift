@@ -55,22 +55,37 @@ def _round_opt(val: Any, ndigits: int = 2) -> float | None:
         return None
 
 
+def _as_dict(val: Any) -> dict[str, Any]:
+    """Return val if it is a dict, otherwise an empty dict."""
+    return val if isinstance(val, dict) else {}
+
+
+def _as_dict_list(val: Any) -> list[dict[str, Any]]:
+    """Normalize a single dict or list of dicts into a clean list[dict]."""
+    if isinstance(val, dict):
+        return [val]
+    if isinstance(val, list):
+        return [item for item in val if isinstance(item, dict)]
+    return []
+
+
 def normalize_plan_intervals(
-    raw_intervals: list[dict[str, Any]] | None,
+    raw_intervals: list[dict[str, Any]] | dict[str, Any] | None,
     max_energy_wh: float | None,
     period_kind: str = "forecast",
 ) -> list[dict[str, Any]]:
     """Flatten GraphQL SmartShift plan intervals into clean Home Assistant timeline dicts."""
-    if not raw_intervals:
+    intervals = _as_dict_list(raw_intervals)
+    if not intervals:
         return []
     out: list[dict[str, Any]] = []
-    for item in raw_intervals:
+    for item in intervals:
         battery_action: str | None = None
         battery_reason: str | None = None
         solar_action: str | None = None
         solar_reason: str | None = None
 
-        decisions = item.get("actionDecisions") or []
+        decisions = _as_dict_list(item.get("actionDecisions"))
         for dec in decisions:
             tname = dec.get("__typename")
             if tname == "SmartShiftBatteryActionDecision":
@@ -85,15 +100,20 @@ def normalize_plan_intervals(
         if soc_pct is None and energy_wh is not None and max_energy_wh and max_energy_wh > 0:
             soc_pct = round((float(energy_wh) / float(max_energy_wh)) * 100.0, 1)
 
-        descriptions = item.get("actionDescriptions") or []
+        raw_descs = item.get("actionDescriptions")
+        descriptions = (
+            [str(d) for d in raw_descs if d is not None]
+            if isinstance(raw_descs, list)
+            else ([str(raw_descs)] if isinstance(raw_descs, str) else [])
+        )
         has_activity = item.get("hasSmartShiftActivity")
         if has_activity is None:
             has_activity = bool(decisions or descriptions)
         else:
             has_activity = bool(has_activity or decisions or descriptions)
 
-        gen_series = item.get("generalUsageSeriesPriceCents") or {}
-        fit_series = item.get("feedInSeriesPriceCents") or {}
+        gen_series = _as_dict(item.get("generalUsageSeriesPriceCents"))
+        fit_series = _as_dict(item.get("feedInSeriesPriceCents"))
 
         entry: dict[str, Any] = {
             "period_start": item.get("periodStart"),
@@ -135,7 +155,7 @@ def normalize_price_windows(
     site_pricing: dict[str, Any] | None,
 ) -> dict[str, dict[str, Any]]:
     """Normalize sitePricing 30m and 5m meterWindows into stitched past+current+forecast timelines per channel."""
-    if not site_pricing:
+    if not isinstance(site_pricing, dict) or not site_pricing:
         return {}
 
     channels: dict[str, dict[str, Any]] = {}
@@ -145,7 +165,7 @@ def normalize_price_windows(
     ) -> dict[str, Any]:
         raw_price = p.get("kwhPriceInCents")
         ml_price = p.get("mlKwhPriceInCents")
-        prange = p.get("mlKwhPriceRange") or p.get("kwhPriceRange") or {}
+        prange = _as_dict(p.get("mlKwhPriceRange")) or _as_dict(p.get("kwhPriceRange"))
         p_min = prange.get("minInCents")
         p_max = prange.get("maxInCents")
 
@@ -181,7 +201,7 @@ def normalize_price_windows(
         ("timeline_30m", "meterWindows"),
         ("timeline_5m", "fiveMinMeterWindows"),
     ):
-        for win in site_pricing.get(field_name) or []:
+        for win in _as_dict_list(site_pricing.get(field_name)):
             utype = str(win.get("usageType") or "").upper()
             if not utype:
                 continue
@@ -200,12 +220,11 @@ def normalize_price_windows(
                 ch["forecast_info"] = win.get("forecastInformation")
 
             stitched: list[dict[str, Any]] = []
-            prev_list = win.get("previousPeriods") or []
+            prev_list = _as_dict_list(win.get("previousPeriods"))
             # Keep last 10 previous 30m (5h) / 6 previous 5m (30m) so total sensor attrs stay well under HA's 16KB limit
             max_prev = 10 if res_key == "timeline_30m" else 6
             for p in prev_list[-max_prev:]:
-                if isinstance(p, dict):
-                    stitched.append(_convert_period(p, sign, "past"))
+                stitched.append(_convert_period(p, sign, "past"))
 
             cur = win.get("currentPeriod")
             if isinstance(cur, dict):
@@ -214,9 +233,8 @@ def normalize_price_windows(
                 if res_key == "timeline_30m" or ch["current"] is None:
                     ch["current"] = cur_item
 
-            for p in win.get("forecastPeriods") or []:
-                if isinstance(p, dict):
-                    stitched.append(_convert_period(p, sign, "forecast"))
+            for p in _as_dict_list(win.get("forecastPeriods")):
+                stitched.append(_convert_period(p, sign, "forecast"))
 
             ch[res_key] = stitched
 
@@ -239,16 +257,17 @@ def _fmt_time_range(rng: dict[str, Any] | None) -> str:
     return f"{start}-{end}"
 
 
-def _date_in_season_ranges(now_local: datetime, ranges: list[dict[str, Any]] | None) -> bool:
+def _date_in_season_ranges(
+    now_local: datetime, ranges: list[dict[str, Any]] | dict[str, Any] | None
+) -> bool:
     """Return True if local month/day falls inside any of the season date ranges (handles year wrap like Nov-Mar)."""
-    if not ranges:
+    range_list = _as_dict_list(ranges)
+    if not range_list:
         return True
     cur_md = (now_local.month, now_local.day)
-    for r in ranges:
-        if not isinstance(r, dict):
-            continue
-        fr = r.get("from") or {}
-        to = r.get("to") or {}
+    for r in range_list:
+        fr = _as_dict(r.get("from"))
+        to = _as_dict(r.get("to"))
         if not (fr.get("month") and to.get("month")):
             return True
         start_md = (int(fr["month"]), int(fr.get("day") or 1))
@@ -293,10 +312,10 @@ def _day_matches(now_local: datetime, day_type: str | None) -> tuple[bool, int]:
 
 def _time_in_range(now_local: datetime, rng: dict[str, Any] | None) -> tuple[bool, bool]:
     """Return (matches, has_explicit_range) for a tariff time-of-day window."""
-    if not isinstance(rng, dict) or not (rng.get("from") and rng.get("to")):
+    if not isinstance(rng, dict):
         return True, False
-    fr = rng["from"]
-    to = rng["to"]
+    fr = _as_dict(rng.get("from"))
+    to = _as_dict(rng.get("to"))
     if fr.get("hour") is None or to.get("hour") is None:
         return True, False
     cur_m = now_local.hour * 60 + now_local.minute
@@ -316,13 +335,13 @@ def normalize_tariff_info(
     raw_tariff_info: dict[str, Any] | None,
 ) -> dict[str, Any]:
     """Normalize siteTariffInfo into clean structured schedules for Home Assistant."""
-    if not raw_tariff_info:
+    if not isinstance(raw_tariff_info, dict) or not raw_tariff_info:
         return {}
 
     network_name = raw_tariff_info.get("networkName")
     formatted_tariffs: list[dict[str, Any]] = []
 
-    for t in raw_tariff_info.get("tariffs") or []:
+    for t in _as_dict_list(raw_tariff_info.get("tariffs")):
         tname = t.get("__typename") or ""
         entry: dict[str, Any] = {
             "kind": tname,
@@ -341,17 +360,18 @@ def normalize_tariff_info(
                     "price_cents_per_kwh": _round_opt(b.get("priceKWH"), 3),
                     "threshold": b.get("threshold"),
                 }
-                for b in (t.get("blocks") or [])
+                for b in _as_dict_list(t.get("blocks"))
             ]
         elif tname in ("TOUTariff", "TOETariff"):
             season_key = "tou" if tname == "TOUTariff" else "toe"
             windows: list[dict[str, Any]] = []
-            for s in t.get(season_key) or []:
+            for s in _as_dict_list(t.get(season_key)):
                 s_name = s.get("season") or "allSeasons"
                 s_ranges = s.get("range")
-                for day_group in s.get("rules") or []:
+                day_groups = _as_dict_list(s.get("rules"))
+                for day_group in day_groups:
                     d_name = day_group.get("day") or "allWeek"
-                    for rule in day_group.get("rules") or []:
+                    for rule in _as_dict_list(day_group.get("rules")):
                         windows.append(
                             {
                                 "season": s_name,
@@ -368,18 +388,21 @@ def normalize_tariff_info(
             entry["windows"] = windows
 
         demand_windows: list[dict[str, Any]] = []
-        for ds in t.get("demand") or []:
+        for ds in _as_dict_list(t.get("demand")):
             s_name = ds.get("season") or "allSeasons"
             s_ranges = ds.get("range")
-            for day_group in ds.get("rules") or []:
+            for day_group in _as_dict_list(ds.get("rules")):
                 d_name = day_group.get("day") or "allWeek"
-                for rule in day_group.get("rules") or []:
+                for rule in _as_dict_list(day_group.get("rules")):
+                    period = str(rule.get("period") or "peak")
+                    if period.lower() == "none":
+                        continue
                     demand_windows.append(
                         {
                             "season": s_name,
                             "season_ranges": s_ranges,
                             "day": d_name,
-                            "period": rule.get("period") or "peak",
+                            "period": period,
                             "window": _fmt_time_range(rule.get("range")),
                             "raw_range": rule.get("range"),
                             "price_cents_per_kw": _round_opt(
@@ -405,6 +428,7 @@ def evaluate_active_tariff_now(
     now_local: datetime,
 ) -> dict[str, Any]:
     """Evaluate active import rate, export (two-way) rate, and demand window at now_local."""
+    normalized_tariffs = _as_dict(normalized_tariffs)
     result: dict[str, Any] = {
         "network_name": normalized_tariffs.get("network_name"),
         "import_code": None,
@@ -423,12 +447,14 @@ def evaluate_active_tariff_now(
         "demand_rate_period": None,
     }
 
-    for t in normalized_tariffs.get("tariffs") or []:
+    for t in _as_dict_list(normalized_tariffs.get("tariffs")):
         ttype = str(t.get("type") or "")
         kind = t.get("kind")
 
         # Check demand windows on any active primary/export tariff
-        for dw in t.get("demand_windows") or []:
+        for dw in _as_dict_list(t.get("demand_windows")):
+            if str(dw.get("period") or "").lower() == "none":
+                continue
             if not _date_in_season_ranges(now_local, dw.get("season_ranges")):
                 continue
             d_ok, _ = _day_matches(now_local, dw.get("day"))
@@ -447,7 +473,7 @@ def evaluate_active_tariff_now(
             result["has_two_way_export_tariff"] = True
             result["export_code"] = t.get("code")
             best_score = -1
-            for w in t.get("windows") or []:
+            for w in _as_dict_list(t.get("windows")):
                 s_ranges = w.get("season_ranges")
                 if not _date_in_season_ranges(now_local, s_ranges):
                     continue
@@ -486,14 +512,14 @@ def evaluate_active_tariff_now(
                 result["import_period"] = "flat"
                 result["import_rate_cents"] = t.get("flat_price_cents_per_kwh")
             elif kind == "BlockTariff":
-                blocks = t.get("blocks") or []
+                blocks = _as_dict_list(t.get("blocks"))
                 result["import_period"] = "block_1"
                 result["import_rate_cents"] = (
                     blocks[0].get("price_cents_per_kwh") if blocks else None
                 )
             elif kind == "TOUTariff":
                 best_score = -1
-                for w in t.get("windows") or []:
+                for w in _as_dict_list(t.get("windows")):
                     s_ranges = w.get("season_ranges")
                     if not _date_in_season_ranges(now_local, s_ranges):
                         continue
@@ -604,12 +630,16 @@ class AmberSmartShiftApiClient:
         errors = body.get("errors")
         data = body.get("data")
         if errors and not data:
-            messages = "; ".join(e.get("message", str(e)) for e in errors)
+            err_items = errors if isinstance(errors, list) else [errors]
+            messages = "; ".join(
+                e.get("message", str(e)) if isinstance(e, dict) else str(e)
+                for e in err_items
+            )
             raise AmberApiError(f"GraphQL error: {messages}")
         if errors:
             _LOGGER.debug("Partial GraphQL errors alongside data: %s", errors)
 
-        return data or {}
+        return _as_dict(data)
 
     async def async_get_sites(self) -> list[dict[str, Any]]:
         """Return list of customer sites with siteId, fullAddress, nmi, and status."""
@@ -618,8 +648,8 @@ class AmberSmartShiftApiClient:
             variables={},
             operation_name="Settings",
         )
-        settings = data.get("settings") or {}
-        sites = settings.get("sites") or []
+        settings = _as_dict(data.get("settings"))
+        sites = _as_dict_list(settings.get("sites"))
         selected = settings.get("selectedSiteId")
         if not sites and selected:
             return [{"siteId": selected, "fullAddress": selected, "siteStatus": "ACTIVE"}]
@@ -658,7 +688,7 @@ class AmberSmartShiftApiClient:
             variables={"siteId": site_id},
             operation_name="SiteTariffInfo",
         )
-        return data.get("siteTariffInfo") or {}
+        return _as_dict(data.get("siteTariffInfo"))
 
     async def async_add_battery_override(
         self,

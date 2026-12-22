@@ -45,6 +45,20 @@ def _num(val: Any) -> float | None:
         return None
 
 
+def _as_dict(val: Any) -> dict[str, Any]:
+    """Return val if it is a dict, otherwise an empty dict."""
+    return val if isinstance(val, dict) else {}
+
+
+def _as_dict_list(val: Any) -> list[dict[str, Any]]:
+    """Normalize a single dict or list of dicts into a clean list[dict]."""
+    if isinstance(val, dict):
+        return [val]
+    if isinstance(val, list):
+        return [item for item in val if isinstance(item, dict)]
+    return []
+
+
 class AmberSmartShiftCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     """Coordinator that polls Amber SmartShift live state, plan, settings, and financials."""
 
@@ -92,27 +106,27 @@ class AmberSmartShiftCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     @property
     def strategy_config(self) -> dict[str, Any]:
         """Return smartshiftBatteryStrategyConfig dict."""
-        return (self.data or {}).get("smartshiftBatteryStrategyConfig") or {}
+        return _as_dict(_as_dict(self.data).get("smartshiftBatteryStrategyConfig"))
 
     @property
     def smartshift_root(self) -> dict[str, Any]:
         """Return nested smartshift GraphQL object."""
-        return (self.data or {}).get("smartshift") or {}
+        return _as_dict(_as_dict(self.data).get("smartshift"))
 
     @property
     def user_settings(self) -> dict[str, Any]:
         """Return smartshiftUserSettings dict."""
-        return (self.data or {}).get("smartshiftUserSettings") or {}
+        return _as_dict(_as_dict(self.data).get("smartshiftUserSettings"))
 
     @property
     def live(self) -> dict[str, Any]:
         """Return smartshift.live telemetry dict."""
-        return self.smartshift_root.get("live") or {}
+        return _as_dict(self.smartshift_root.get("live"))
 
     @property
     def live_metrics(self) -> dict[str, Any]:
         """Return today's cumulative SmartShiftMetricsWithInterval dict, if available."""
-        lm = self.live.get("liveMetrics") or {}
+        lm = _as_dict(self.live.get("liveMetrics"))
         if lm.get("__typename") == "SmartShiftMetricsWithInterval":
             return lm
         return {}
@@ -120,43 +134,42 @@ class AmberSmartShiftCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     @property
     def during_control_summary(self) -> dict[str, Any]:
         """Return cost/energy summary accumulated during an active manual override."""
-        info = self.smartshift_root.get("batteryOverridesInfo") or {}
-        summary = info.get("duringControlSummary")
-        return summary if isinstance(summary, dict) else {}
+        info = _as_dict(self.smartshift_root.get("batteryOverridesInfo"))
+        return _as_dict(info.get("duringControlSummary"))
 
     @property
     def cost_so_far(self) -> dict[str, Any]:
         """Return current billing cycle costSoFar breakdown dict."""
-        return (self.data or {}).get("costSoFar") or {}
+        return _as_dict(_as_dict(self.data).get("costSoFar"))
 
     @property
     def value_metrics(self) -> dict[str, Any]:
         """Return valueMetrics dict (weekly, monthly, and lifetime earnings/savings)."""
-        return (self.data or {}).get("valueMetrics") or {}
+        return _as_dict(_as_dict(self.data).get("valueMetrics"))
 
     @property
     def snapshots(self) -> dict[str, Any]:
         """Return snapshots dict (periodSummary and lifetimeSavingSummary)."""
-        return (self.data or {}).get("snapshots") or {}
+        return _as_dict(_as_dict(self.data).get("snapshots"))
 
     @property
     def normalized_tariffs(self) -> dict[str, Any]:
         """Return normalized siteTariffInfo dict."""
-        return (self.data or {}).get("_normalized_tariffs") or {}
+        return _as_dict(_as_dict(self.data).get("_normalized_tariffs"))
 
     @property
     def energy_and_price_summary(self) -> dict[str, Any]:
         """Return aggregated Grid Sent/Received kWh totals and Average Buy/Sell prices (c/kWh)."""
-        return (self.data or {}).get("_energy_price_summary") or {}
+        return _as_dict(_as_dict(self.data).get("_energy_price_summary"))
 
     @property
     def value_metrics_cards(self) -> dict[str, dict[str, Any]]:
         """Return latest week's metricsCards indexed by __typename."""
-        weeks = self.value_metrics.get("weeks") or []
+        weeks = _as_dict_list(self.value_metrics.get("weeks"))
         if not weeks:
             return {}
         cards: dict[str, dict[str, Any]] = {}
-        for card in weeks[0].get("metricsCards") or []:
+        for card in _as_dict_list(weeks[0].get("metricsCards")):
             tname = card.get("__typename")
             if tname:
                 # For UsageMetricsCard there may be multiple channels; keep 'general' or first
@@ -175,9 +188,9 @@ class AmberSmartShiftCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self, raw: dict[str, Any]
     ) -> dict[str, Any]:
         """Compute total power received/sent (kWh) and average buy/sell prices (c/kWh)."""
-        ss = raw.get("smartshift") or {}
-        live = ss.get("live") or {}
-        lm = live.get("liveMetrics") or {}
+        ss = _as_dict(raw.get("smartshift"))
+        live = _as_dict(ss.get("live"))
+        lm = _as_dict(live.get("liveMetrics"))
         if lm.get("__typename") != "SmartShiftMetricsWithInterval":
             lm = {}
 
@@ -198,7 +211,7 @@ class AmberSmartShiftCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
 
         # Parse costSoFar lineItems for current billing cycle kWh, $, and daily supply charges
-        csf = raw.get("costSoFar") or {}
+        csf = _as_dict(raw.get("costSoFar"))
         csf_import_kwh = 0.0
         csf_import_aud = 0.0
         has_csf_import = False
@@ -209,9 +222,9 @@ class AmberSmartShiftCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         daily_supply_cents = 0.0
         has_daily_supply = False
 
-        for cat in csf.get("categories") or []:
+        for cat in _as_dict_list(csf.get("categories")):
             cat_tag = f"{cat.get('type') or ''} {cat.get('title') or ''}".lower()
-            for li in cat.get("lineItems") or []:
+            for li in _as_dict_list(cat.get("lineItems")):
                 unit = str(li.get("unit") or "").strip().lower()
                 qty = _num(li.get("quantity"))
                 val_aud = _num(li.get("value"))
@@ -245,23 +258,25 @@ class AmberSmartShiftCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         has_daily_supply = True
                         daily_supply_cents += (val_aud / qty) * 100.0
 
-        # Parse snapshots.periodSummary
-        snaps = raw.get("snapshots") or {}
+        # Parse snapshots.periodSummary (single CombinedSummary dict in Amber schema, or list of dicts)
+        snaps = _as_dict(raw.get("snapshots"))
         snap_import_kwh = 0.0
         snap_import_cents = 0.0
         has_snap_import = False
+        has_snap_import_cost = False
         snap_export_kwh = 0.0
         snap_export_cents = 0.0
         has_snap_export = False
 
-        for ps in snaps.get("periodSummary") or []:
+        for ps in _as_dict_list(snaps.get("periodSummary")):
             ut = str(ps.get("usageType") or "").upper()
             ukwh = _num(ps.get("usageKwh"))
             ccents = _num(ps.get("costInCents"))
-            if ut in ("GENERAL", "CONTROLLED_LOAD") and ukwh is not None:
+            if ut in ("GENERAL", "CONTROLLED_LOAD", "COMBINED", "") and ukwh is not None:
                 has_snap_import = True
                 snap_import_kwh += abs(ukwh)
-                if ccents is not None:
+                if ccents is not None and (ut in ("GENERAL", "CONTROLLED_LOAD") or ccents > 0):
+                    has_snap_import_cost = True
                     snap_import_cents += ccents
             elif ut == "FEED_IN" and ukwh is not None:
                 has_snap_export = True
@@ -270,15 +285,15 @@ class AmberSmartShiftCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     snap_export_cents += abs(ccents)
 
         lifetime_avg_buy = _num(
-            (snaps.get("lifetimeSavingSummary") or {}).get("averagePriceInCents")
+            _as_dict(snaps.get("lifetimeSavingSummary")).get("averagePriceInCents")
         )
 
         # Parse valueMetrics cards
-        vm = raw.get("valueMetrics") or {}
+        vm = _as_dict(raw.get("valueMetrics"))
         cards: dict[str, dict[str, Any]] = {}
-        weeks = vm.get("weeks") or []
+        weeks = _as_dict_list(vm.get("weeks"))
         if weeks:
-            for card in weeks[0].get("metricsCards") or []:
+            for card in _as_dict_list(weeks[0].get("metricsCards")):
                 tn = card.get("__typename")
                 if tn:
                     if tn == "UsageMetricsCard" and tn in cards:
@@ -324,7 +339,7 @@ class AmberSmartShiftCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         snap_avg_buy_cents = (
             round(snap_import_cents / snap_import_kwh, 2)
-            if (has_snap_import and snap_import_kwh > 0.001)
+            if (has_snap_import and has_snap_import_cost and snap_import_kwh > 0.001)
             else None
         )
         snap_avg_sell_cents = (
@@ -407,12 +422,12 @@ class AmberSmartShiftCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     @property
     def plan(self) -> dict[str, Any]:
         """Return smartshift.plan dict."""
-        return self.smartshift_root.get("plan") or {}
+        return _as_dict(self.smartshift_root.get("plan"))
 
     @property
     def automation_settings(self) -> dict[str, Any]:
         """Return smartshift.automationSettings dict."""
-        return self.smartshift_root.get("automationSettings") or {}
+        return _as_dict(self.smartshift_root.get("automationSettings"))
 
     @property
     def config_id(self) -> str | None:
@@ -420,10 +435,10 @@ class AmberSmartShiftCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         cid = self.strategy_config.get("configId")
         if cid:
             return str(cid)
-        bset = self.smartshift_root.get("batterySetting") or {}
+        bset = _as_dict(self.smartshift_root.get("batterySetting"))
         if bset.get("selectedConfigId"):
             return str(bset["selectedConfigId"])
-        configs = bset.get("configs") or []
+        configs = _as_dict_list(bset.get("configs"))
         if configs and configs[0].get("configId"):
             return str(configs[0]["configId"])
         return None
@@ -431,7 +446,7 @@ class AmberSmartShiftCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     @property
     def effective_override(self) -> dict[str, Any] | None:
         """Return currently effective manual battery override, if any."""
-        info = self.smartshift_root.get("batteryOverridesInfo") or {}
+        info = _as_dict(self.smartshift_root.get("batteryOverridesInfo"))
         eff = info.get("effectiveOverride")
         if isinstance(eff, dict) and eff.get("overrideId"):
             return eff
@@ -447,22 +462,22 @@ class AmberSmartShiftCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     @property
     def normalized_forecast_plan(self) -> list[dict[str, Any]]:
         """Return normalized list of upcoming SmartShift plan intervals."""
-        return (self.data or {}).get("_normalized_forecast", [])
+        return _as_dict_list(_as_dict(self.data).get("_normalized_forecast"))
 
     @property
     def normalized_past_plan(self) -> list[dict[str, Any]]:
         """Return normalized list of recent past SmartShift plan intervals."""
-        return (self.data or {}).get("_normalized_past", [])
+        return _as_dict_list(_as_dict(self.data).get("_normalized_past"))
 
     @property
     def site_pricing(self) -> dict[str, Any]:
         """Return raw sitePricing GraphQL dict."""
-        return (self.data or {}).get("sitePricing") or {}
+        return _as_dict(_as_dict(self.data).get("sitePricing"))
 
     @property
     def price_timelines(self) -> dict[str, dict[str, Any]]:
         """Return normalized 30m and 5m price timelines keyed by channel ('GENERAL', 'FEED_IN', 'CONTROLLED_LOAD')."""
-        return (self.data or {}).get("_normalized_prices", {})
+        return _as_dict(_as_dict(self.data).get("_normalized_prices"))
 
     async def _async_update_data(self) -> dict[str, Any]:
         """Fetch latest SmartShift state, telemetry, and 24h plan."""
@@ -475,24 +490,36 @@ class AmberSmartShiftCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         except Exception as err:
             raise UpdateFailed(f"Unexpected error communicating with Amber: {err}") from err
 
-        ss = raw.get("smartshift") or {}
-        live = ss.get("live") or {}
-        plan = ss.get("plan") or {}
-        max_wh = live.get("batteryMaxEnergyWh")
-        fdata = plan.get("forecastData") or {}
+        if not isinstance(raw, dict):
+            raw = {}
 
-        if fdata.get("__typename") == "PastAndForecastData":
-            raw["_normalized_forecast"] = normalize_plan_intervals(
-                fdata.get("forecast"), max_wh, period_kind="forecast"
-            )
-            raw["_normalized_past"] = normalize_plan_intervals(
-                fdata.get("past"), max_wh, period_kind="past"
-            )
-        else:
+        ss = _as_dict(raw.get("smartshift"))
+        live = _as_dict(ss.get("live"))
+        plan = _as_dict(ss.get("plan"))
+        max_wh = _num(live.get("batteryMaxEnergyWh"))
+        fdata = _as_dict(plan.get("forecastData"))
+
+        try:
+            if fdata.get("__typename") == "PastAndForecastData":
+                raw["_normalized_forecast"] = normalize_plan_intervals(
+                    fdata.get("forecast"), max_wh, period_kind="forecast"
+                )
+                raw["_normalized_past"] = normalize_plan_intervals(
+                    fdata.get("past"), max_wh, period_kind="past"
+                )
+            else:
+                raw["_normalized_forecast"] = []
+                raw["_normalized_past"] = []
+        except Exception as err:
+            _LOGGER.warning("Error normalizing Amber SmartShift plan intervals: %s", err)
             raw["_normalized_forecast"] = []
             raw["_normalized_past"] = []
 
-        raw["_normalized_prices"] = normalize_price_windows(raw.get("sitePricing"))
+        try:
+            raw["_normalized_prices"] = normalize_price_windows(raw.get("sitePricing"))
+        except Exception as err:
+            _LOGGER.warning("Error normalizing Amber sitePricing timelines: %s", err)
+            raw["_normalized_prices"] = {}
 
         now_mono = time.monotonic()
         if (
@@ -501,7 +528,7 @@ class AmberSmartShiftCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         ):
             try:
                 fin = await self.api.async_get_cost_and_earnings(self.site_id)
-                if fin:
+                if isinstance(fin, dict) and fin:
                     self._cached_financials = fin
                     self._financials_fetched_at = now_mono
             except Exception as err:
@@ -521,7 +548,7 @@ class AmberSmartShiftCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         ):
             try:
                 tinfo = await self.api.async_get_site_tariff_info(self.site_id)
-                if tinfo:
+                if isinstance(tinfo, dict) and tinfo:
                     self._cached_tariff_info = normalize_tariff_info(tinfo)
                     self._tariff_fetched_at = now_mono
             except Exception as err:
@@ -533,7 +560,15 @@ class AmberSmartShiftCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self._cached_tariff_info:
             raw["_normalized_tariffs"] = self._cached_tariff_info
 
-        raw["_energy_price_summary"] = self._compute_energy_and_price_summary(raw)
+        try:
+            raw["_energy_price_summary"] = self._compute_energy_and_price_summary(raw)
+        except Exception as err:
+            _LOGGER.warning(
+                "Error computing Amber energy and price summary: %s",
+                err,
+                exc_info=True,
+            )
+            raw["_energy_price_summary"] = {}
 
         return raw
 

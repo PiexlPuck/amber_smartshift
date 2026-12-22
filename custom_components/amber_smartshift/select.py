@@ -103,10 +103,14 @@ class SmartShiftModeSelect(
         if self._is_migrated:
             cur = self.coordinator.automation_settings.get("activityLevel")
             opts = list(ACTIVITY_LEVELS)
-            if cur and cur not in opts:
+            if cur and str(cur) not in opts:
                 opts.append(str(cur))
             return opts
-        return list(STRATEGY_PROFILES)
+        prof = self.coordinator.strategy_config.get("profile")
+        opts = list(STRATEGY_PROFILES)
+        if prof and str(prof) not in opts:
+            opts.append(str(prof))
+        return opts
 
     @property
     def current_option(self) -> str | None:
@@ -125,8 +129,14 @@ class SmartShiftModeSelect(
                     "entityId": item["entityId"],
                     "valuePercent": int(item["valuePercent"]),
                 }
-                for item in (auto.get("outageReserveLevels") or [])
-                if item.get("entityId") is not None
+                for item in (
+                    auto.get("outageReserveLevels")
+                    if isinstance(auto.get("outageReserveLevels"), list)
+                    else []
+                )
+                if isinstance(item, dict)
+                and item.get("entityId") is not None
+                and item.get("valuePercent") is not None
             ]
             await self.coordinator.api.async_set_automation_settings(
                 site_id=self.coordinator.site_id,
