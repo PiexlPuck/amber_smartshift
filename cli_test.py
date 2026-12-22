@@ -279,11 +279,35 @@ async def _run() -> None:
         fdata = plan.get("forecastData") or {}
         if fdata.get("__typename") == "PastAndForecastData":
             forecast = api_mod.normalize_plan_intervals(
-                fdata.get("forecast"), live.get("batteryMaxEnergyWh")
+                fdata.get("forecast"), live.get("batteryMaxEnergyWh"), period_kind="forecast"
             )
+            active_only = [
+                iv
+                for iv in forecast
+                if iv.get("has_activity")
+                or (
+                    iv.get("battery_action")
+                    and str(iv["battery_action"]).upper() not in ("SELF_CONSUME", "NONE", "IDLE")
+                )
+                or iv.get("solar_action")
+                or iv.get("action_descriptions")
+            ]
+            print(
+                f"\n=== Scheduled SmartShift Active Interventions ({len(active_only)} active intervals) ==="
+            )
+            if active_only:
+                for b in _summarize_blocks(active_only):
+                    print(
+                        f"  ⚡ {b['start']} -> {b['end']} | {b['action']:<16} | "
+                        f"SoC: {b['start_soc']}%->{b['end_soc']}% | "
+                        f"Buy: {b['import_c']}c / FiT: {b['fit_c']}c | {b['reason']}"
+                    )
+            else:
+                print("  No active charge/dispatch/preserve/curtail interventions scheduled (Self-Consume).")
+
             blocks = _summarize_blocks(forecast)
             print(
-                f"\n=== Upcoming SmartShift Plan ({len(forecast)} intervals / {len(blocks)} blocks) ==="
+                f"\n=== Full 24h SmartShift Plan ({len(forecast)} intervals / {len(blocks)} blocks) ==="
             )
             for b in blocks:
                 print(
@@ -293,6 +317,17 @@ async def _run() -> None:
                 )
         else:
             print("\n=== Plan Data ===", fdata)
+
+        price_channels = api_mod.normalize_price_windows(state.get("sitePricing"))
+        if price_channels:
+            gen_30 = (price_channels.get("GENERAL") or {}).get("timeline_30m", [])
+            fit_30 = (price_channels.get("FEED_IN") or {}).get("timeline_30m", [])
+            gen_5 = (price_channels.get("GENERAL") or {}).get("timeline_5m", [])
+            print(
+                f"\n=== Price Timelines ===\n"
+                f"  Grid Import (GENERAL): {len(gen_30)} x 30m intervals, {len(gen_5)} x 5m intervals\n"
+                f"  Solar/Battery (FEED_IN): {len(fit_30)} x 30m intervals"
+            )
 
         if args.override:
             if not config_id:

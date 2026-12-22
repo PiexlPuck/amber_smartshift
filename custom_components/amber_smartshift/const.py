@@ -70,7 +70,12 @@ query Settings($siteId: String) {
 
 # Combined read query matching exact fields used by the Amber mobile app v6.33.0
 QUERY_SMARTSHIFT_STATE = """
-query SmartShiftState($siteId: String, $env: String!, $showSolarPrice: Boolean) {
+query SmartShiftState(
+  $siteId: String
+  $env: String!
+  $showSolarPrice: Boolean
+  $numberOfPrevFiveMinPeriods: Float
+) {
   smartshiftExperience(siteId: $siteId, env: $env) {
     batteryEnrolled
     solarEnrolled
@@ -193,8 +198,10 @@ query SmartShiftState($siteId: String, $env: String!, $showSolarPrice: Boolean) 
             generalUsagePriceCents
             feedInPriceCents
             batteryEnergyWh
+            batteryStateOfChargePercentage
             solarPowerW
             fixedLoadPowerW
+            hasSmartShiftActivity
             actionDescriptions
             actionDecisions {
               __typename
@@ -226,8 +233,10 @@ query SmartShiftState($siteId: String, $env: String!, $showSolarPrice: Boolean) 
               p90
             }
             batteryEnergyWh
+            batteryStateOfChargePercentage
             solarPowerW
             fixedLoadPowerW
+            hasSmartShiftActivity
             actionDescriptions
             actionDecisions {
               __typename
@@ -338,14 +347,64 @@ query SmartShiftState($siteId: String, $env: String!, $showSolarPrice: Boolean) 
       }
     }
   }
-  sitePricing(siteId: $siteId, showSolarPrice: $showSolarPrice) {
+  sitePricing(
+    siteId: $siteId
+    showSolarPrice: $showSolarPrice
+    numberOfPrevFiveMinPeriods: $numberOfPrevFiveMinPeriods
+  ) {
+    generalRemark
+    solarRemark
+    spikeRemark
     meterWindows {
       usageType
+      forecastInformation {
+        start
+        end
+        level
+        title
+        message
+      }
+      previousPeriods {
+        ...periodFields
+      }
       currentPeriod {
-        demandWindow
+        ...periodFields
+      }
+      forecastPeriods {
+        ...periodFields
+      }
+    }
+    fiveMinMeterWindows {
+      usageType
+      previousPeriods {
+        ...periodFields
+      }
+      currentPeriod {
+        ...periodFields
+      }
+      forecastPeriods {
+        ...periodFields
       }
     }
   }
+}
+
+fragment periodFields on MarketPeriod {
+  start
+  kwhPriceInCents
+  kwhPriceRange {
+    minInCents
+    maxInCents
+  }
+  mlKwhPriceInCents
+  mlKwhPriceRange {
+    minInCents
+    maxInCents
+  }
+  renewablePercentage
+  indicator
+  demandWindow
+  estimate
 }
 """
 

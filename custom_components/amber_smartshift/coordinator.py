@@ -12,7 +12,12 @@ from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .api import AmberApiError, AmberSmartShiftApiClient, normalize_plan_intervals
+from .api import (
+    AmberApiError,
+    AmberSmartShiftApiClient,
+    normalize_plan_intervals,
+    normalize_price_windows,
+)
 from .cognito import CognitoAuthError
 from .const import (
     CONF_SCAN_INTERVAL,
@@ -187,6 +192,16 @@ class AmberSmartShiftCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """Return normalized list of recent past SmartShift plan intervals."""
         return (self.data or {}).get("_normalized_past", [])
 
+    @property
+    def site_pricing(self) -> dict[str, Any]:
+        """Return raw sitePricing GraphQL dict."""
+        return (self.data or {}).get("sitePricing") or {}
+
+    @property
+    def price_timelines(self) -> dict[str, dict[str, Any]]:
+        """Return normalized 30m and 5m price timelines keyed by channel ('GENERAL', 'FEED_IN', 'CONTROLLED_LOAD')."""
+        return (self.data or {}).get("_normalized_prices", {})
+
     async def _async_update_data(self) -> dict[str, Any]:
         """Fetch latest SmartShift state, telemetry, and 24h plan."""
         try:
@@ -206,14 +221,16 @@ class AmberSmartShiftCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         if fdata.get("__typename") == "PastAndForecastData":
             raw["_normalized_forecast"] = normalize_plan_intervals(
-                fdata.get("forecast"), max_wh
+                fdata.get("forecast"), max_wh, period_kind="forecast"
             )
             raw["_normalized_past"] = normalize_plan_intervals(
-                fdata.get("past"), max_wh
+                fdata.get("past"), max_wh, period_kind="past"
             )
         else:
             raw["_normalized_forecast"] = []
             raw["_normalized_past"] = []
+
+        raw["_normalized_prices"] = normalize_price_windows(raw.get("sitePricing"))
 
         now_mono = time.monotonic()
         if (

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime
 import re
 from typing import Any
 
@@ -17,6 +18,7 @@ from homeassistant.const import PERCENTAGE, UnitOfEnergy, UnitOfPower
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
+from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN
 from .coordinator import AmberSmartShiftCoordinator
@@ -52,6 +54,97 @@ def _dollars_to_aud(val: Any) -> float | None:
     """Round a dollar value to 2 decimal places."""
     num = _to_float(val)
     return round(num, 2) if num is not None else None
+
+
+_PASSIVE_BATTERY_ACTIONS = {"", "NONE", "IDLE", "SELF_CONSUME", "SELF-CONSUME"}
+_PASSIVE_SOLAR_ACTIONS = {"", "NONE", "IDLE", "NORMAL", "UNCURTAILED"}
+_PASSIVE_DESCRIPTIONS = {"", "self consume", "self-consume", "self consuming", "self-consuming"}
+
+
+def is_active_smartshift_interval(iv: dict[str, Any]) -> bool:
+    """Return True if SmartShift is actively intervening (charging, dispatching, preserving, or curtailing)."""
+    b_act = str(iv.get("battery_action") or "").strip().upper()
+    s_act = str(iv.get("solar_action") or "").strip().upper()
+    descs = [str(d).strip() for d in (iv.get("action_descriptions") or []) if str(d).strip()]
+
+    if b_act and b_act not in _PASSIVE_BATTERY_ACTIONS:
+        return True
+    if s_act and s_act not in _PASSIVE_SOLAR_ACTIONS:
+        return True
+    if any(d.lower() not in _PASSIVE_DESCRIPTIONS for d in descs):
+        return True
+    if iv.get("has_activity") and not b_act and not descs:
+        return True
+    return False
+
+
+def extract_planned_events(intervals: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Extract and merge consecutive intervals where SmartShift has an active action scheduled."""
+    events: list[dict[str, Any]] = []
+    for iv in intervals:
+        if not is_active_smartshift_interval(iv):
+            continue
+
+        b_act = iv.get("battery_action")
+        s_act = iv.get("solar_action")
+        descs = [str(d).strip() for d in (iv.get("action_descriptions") or []) if str(d).strip()]
+        primary_action = b_act or s_act or (descs[0] if descs else "ACTIVE")
+        description = descs[0] if descs else str(primary_action).replace("_", " ").title()
+        reason = iv.get("battery_reason") or iv.get("solar_reason") or ""
+
+        gen_c = _to_float(iv.get("general_price_cents"))
+        fit_c = _to_float(iv.get("feed_in_price_cents"))
+
+        if (
+            events
+            and events[-1]["end"] == iv.get("period_start")
+            and events[-1]["action"] == primary_action
+            and events[-1]["solar_action"] == s_act
+        ):
+            ev = events[-1]
+            ev["end"] = iv.get("period_end")
+            ev["end_soc_pct"] = iv.get("projected_soc_pct")
+            ev["intervals"] += 1
+            if gen_c is not None:
+                ev["_gen_list"].append(gen_c)
+            if fit_c is not None:
+                ev["_fit_list"].append(fit_c)
+        else:
+            events.append(
+                {
+                    "start": iv.get("period_start"),
+                    "end": iv.get("period_end"),
+                    "action": str(primary_action),
+                    "description": description,
+                    "battery_action": b_act,
+                    "solar_action": s_act,
+                    "reason": reason,
+                    "start_soc_pct": iv.get("projected_soc_pct"),
+                    "end_soc_pct": iv.get("projected_soc_pct"),
+                    "intervals": 1,
+                    "_gen_list": [gen_c] if gen_c is not None else [],
+                    "_fit_list": [fit_c] if fit_c is not None else [],
+                }
+            )
+
+    for ev in events:
+        gen_list = ev.pop("_gen_list")
+        fit_list = ev.pop("_fit_list")
+        ev["avg_import_cents"] = (
+            round(sum(gen_list) / len(gen_list), 2) if gen_list else None
+        )
+        ev["avg_feed_in_cents"] = (
+            round(sum(fit_list) / len(fit_list), 2) if fit_list else None
+        )
+        start_dt = dt_util.parse_datetime(str(ev["start"])) if ev.get("start") else None
+        end_dt = dt_util.parse_datetime(str(ev["end"])) if ev.get("end") else None
+        if start_dt and end_dt:
+            ev["duration_minutes"] = max(
+                0, int(round((end_dt - start_dt).total_seconds() / 60.0))
+            )
+        else:
+            ev["duration_minutes"] = ev["intervals"] * 30
+    return events
 
 
 def summarize_action_blocks(intervals: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -159,7 +252,27 @@ TELEMETRY_AND_FINANCIAL_SENSORS: tuple[SmartShiftSensorDescription, ...] = (
         native_unit_of_measurement="c/kWh",
         state_class=SensorStateClass.MEASUREMENT,
         icon="mdi:currency-usd",
-        value_fn=lambda c: _dollars_to_aud(c.live.get("currentGeneralUsagePrice")),
+        value_fn=lambda c: (
+            _dollars_to_aud(c.live.get("currentGeneralUsagePrice"))
+            if c.live.get("currentGeneralUsagePrice") is not None
+            else (
+                (c.price_timelines.get("GENERAL") or {}).get("current") or {}
+            ).get("price_cents")
+        ),
+        attrs_fn=lambda c: {
+            "general_remark": c.site_pricing.get("generalRemark"),
+            "spike_remark": c.site_pricing.get("spikeRemark"),
+            "current_period": (c.price_timelines.get("GENERAL") or {}).get("current"),
+            "forecast_alert": (c.price_timelines.get("GENERAL") or {}).get(
+                "forecast_info"
+            ),
+            "timeline_30m": (c.price_timelines.get("GENERAL") or {}).get(
+                "timeline_30m", []
+            ),
+            "timeline_5m": (c.price_timelines.get("GENERAL") or {}).get(
+                "timeline_5m", []
+            ),
+        },
     ),
     SmartShiftSensorDescription(
         key="feed_in_price",
@@ -167,7 +280,26 @@ TELEMETRY_AND_FINANCIAL_SENSORS: tuple[SmartShiftSensorDescription, ...] = (
         native_unit_of_measurement="c/kWh",
         state_class=SensorStateClass.MEASUREMENT,
         icon="mdi:solar-panel",
-        value_fn=lambda c: _dollars_to_aud(c.live.get("currentFeedInPrice")),
+        value_fn=lambda c: (
+            _dollars_to_aud(c.live.get("currentFeedInPrice"))
+            if c.live.get("currentFeedInPrice") is not None
+            else (
+                (c.price_timelines.get("FEED_IN") or {}).get("current") or {}
+            ).get("price_cents")
+        ),
+        attrs_fn=lambda c: {
+            "solar_remark": c.site_pricing.get("solarRemark"),
+            "current_period": (c.price_timelines.get("FEED_IN") or {}).get("current"),
+            "forecast_alert": (c.price_timelines.get("FEED_IN") or {}).get(
+                "forecast_info"
+            ),
+            "timeline_30m": (c.price_timelines.get("FEED_IN") or {}).get(
+                "timeline_30m", []
+            ),
+            "timeline_5m": (c.price_timelines.get("FEED_IN") or {}).get(
+                "timeline_5m", []
+            ),
+        },
     ),
     SmartShiftSensorDescription(
         key="renewables",
@@ -410,6 +542,8 @@ async def async_setup_entry(
     coordinator: AmberSmartShiftCoordinator = hass.data[DOMAIN][entry.entry_id]
     entities: list[SensorEntity] = [
         SmartShiftPlanSensor(coordinator),
+        SmartShiftNextActionSensor(coordinator),
+        SmartShiftNextActionTimeSensor(coordinator),
         SmartShiftPowerStateSensor(coordinator),
         SmartShiftActiveOverrideSensor(coordinator),
         SmartShiftBillCostSoFarSensor(coordinator),
@@ -464,6 +598,8 @@ class SmartShiftPlanSensor(SmartShiftBaseSensor):
         fdata = plan.get("forecastData") or {}
         forecast = self.coordinator.normalized_forecast_plan
         past = self.coordinator.normalized_past_plan
+        recent_past = past[-6:]
+        planned_events = extract_planned_events(forecast)
         return {
             "power_state": plan.get("powerState"),
             "power_state_description": plan.get("powerStateDescription"),
@@ -472,13 +608,126 @@ class SmartShiftPlanSensor(SmartShiftBaseSensor):
             "action_description": plan.get("powerStateActionDescription"),
             "battery_max_energy_wh": self.coordinator.live.get("batteryMaxEnergyWh"),
             "forecast_intervals_count": len(forecast),
+            "planned_events_count": len(planned_events),
+            "planned_events": planned_events,
             "schedule_blocks": summarize_action_blocks(forecast),
             "forecast": forecast,
-            "past": past[-12:],
+            "past": recent_past,
             "forecast_error": fdata.get("forecastError")
             if fdata.get("__typename") == "PastAndForecastData"
             else (fdata if fdata.get("__typename") == "SmartShiftDataError" else None),
         }
+
+
+class SmartShiftNextActionSensor(SmartShiftBaseSensor):
+    """Sensor showing the next time SmartShift is scheduled to actively intervene (charge/dispatch/preserve/curtail)."""
+
+    _attr_name = "Next SmartShift Action"
+    _attr_icon = "mdi:clock-fast"
+
+    def __init__(self, coordinator: AmberSmartShiftCoordinator) -> None:
+        super().__init__(coordinator, "next_smartshift_action")
+
+    def _upcoming_events(self) -> list[dict[str, Any]]:
+        now = dt_util.utcnow()
+        events = extract_planned_events(self.coordinator.normalized_forecast_plan)
+        out: list[dict[str, Any]] = []
+        for ev in events:
+            end_dt = dt_util.parse_datetime(str(ev["end"])) if ev.get("end") else None
+            if end_dt is None or end_dt > now:
+                out.append(ev)
+        return out
+
+    @property
+    def native_value(self) -> str:
+        events = self._upcoming_events()
+        if not events:
+            return "None scheduled (Self-Consume)"
+
+        nxt = events[0]
+        now = dt_util.utcnow()
+        start_dt = dt_util.parse_datetime(str(nxt["start"])) if nxt.get("start") else None
+        end_dt = dt_util.parse_datetime(str(nxt["end"])) if nxt.get("end") else None
+        label = nxt.get("description") or nxt.get("action") or "Active"
+
+        if start_dt and end_dt:
+            local_start = dt_util.as_local(start_dt).strftime("%H:%M")
+            local_end = dt_util.as_local(end_dt).strftime("%H:%M")
+            if start_dt <= now < end_dt:
+                return f"Now until {local_end} — {label}"
+            return f"{local_start}–{local_end} — {label}"
+        return str(label)
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        events = self._upcoming_events()
+        recent_events = extract_planned_events(self.coordinator.normalized_past_plan)
+        if not events:
+            return {
+                "has_upcoming_action": False,
+                "is_active_now": False,
+                "planned_events": [],
+                "recent_events": recent_events,
+            }
+
+        nxt = events[0]
+        now = dt_util.utcnow()
+        start_dt = dt_util.parse_datetime(str(nxt["start"])) if nxt.get("start") else None
+        end_dt = dt_util.parse_datetime(str(nxt["end"])) if nxt.get("end") else None
+        is_active = bool(start_dt and end_dt and start_dt <= now < end_dt)
+        mins_until = (
+            0
+            if is_active
+            else (
+                max(0, int(round((start_dt - now).total_seconds() / 60.0)))
+                if start_dt
+                else None
+            )
+        )
+
+        return {
+            "has_upcoming_action": True,
+            "is_active_now": is_active,
+            "next_action": nxt.get("action"),
+            "description": nxt.get("description"),
+            "battery_action": nxt.get("battery_action"),
+            "solar_action": nxt.get("solar_action"),
+            "reason": nxt.get("reason"),
+            "next_start": dt_util.as_local(start_dt).isoformat() if start_dt else nxt.get("start"),
+            "next_end": dt_util.as_local(end_dt).isoformat() if end_dt else nxt.get("end"),
+            "minutes_until_start": mins_until,
+            "duration_minutes": nxt.get("duration_minutes"),
+            "start_soc_pct": nxt.get("start_soc_pct"),
+            "end_soc_pct": nxt.get("end_soc_pct"),
+            "avg_import_cents": nxt.get("avg_import_cents"),
+            "avg_feed_in_cents": nxt.get("avg_feed_in_cents"),
+            "planned_events": events,
+            "recent_events": recent_events,
+        }
+
+
+class SmartShiftNextActionTimeSensor(SmartShiftBaseSensor):
+    """Timestamp sensor for the start of the next scheduled SmartShift intervention."""
+
+    _attr_name = "Next SmartShift Action Time"
+    _attr_device_class = SensorDeviceClass.TIMESTAMP
+    _attr_icon = "mdi:calendar-arrow-right"
+
+    def __init__(self, coordinator: AmberSmartShiftCoordinator) -> None:
+        super().__init__(coordinator, "next_smartshift_action_time")
+
+    @property
+    def native_value(self) -> datetime | None:
+        now = dt_util.utcnow()
+        for ev in extract_planned_events(self.coordinator.normalized_forecast_plan):
+            end_dt = dt_util.parse_datetime(str(ev["end"])) if ev.get("end") else None
+            if end_dt is None or end_dt > now:
+                return (
+                    dt_util.parse_datetime(str(ev["start"]))
+                    if ev.get("start")
+                    else None
+                )
+        return None
 
 
 class SmartShiftPowerStateSensor(SmartShiftBaseSensor):

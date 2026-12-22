@@ -45,11 +45,21 @@ def _iso_utc(dt: datetime) -> str:
     return utc_dt.strftime("%Y-%m-%dT%H:%M:%S.") + f"{utc_dt.microsecond // 1000:03d}Z"
 
 
+def _round_opt(val: Any, ndigits: int = 2) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        return round(float(val), ndigits)
+    except (TypeError, ValueError):
+        return None
+
+
 def normalize_plan_intervals(
     raw_intervals: list[dict[str, Any]] | None,
     max_energy_wh: float | None,
+    period_kind: str = "forecast",
 ) -> list[dict[str, Any]]:
-    """Flatten GraphQL SmartShift plan intervals into clean Home Assistant dicts."""
+    """Flatten GraphQL SmartShift plan intervals into clean Home Assistant timeline dicts."""
     if not raw_intervals:
         return []
     out: list[dict[str, Any]] = []
@@ -59,7 +69,8 @@ def normalize_plan_intervals(
         solar_action: str | None = None
         solar_reason: str | None = None
 
-        for dec in item.get("actionDecisions") or []:
+        decisions = item.get("actionDecisions") or []
+        for dec in decisions:
             tname = dec.get("__typename")
             if tname == "SmartShiftBatteryActionDecision":
                 battery_action = dec.get("batteryAction")
@@ -68,29 +79,147 @@ def normalize_plan_intervals(
                 solar_action = dec.get("solarAction")
                 solar_reason = dec.get("reason")
 
-        energy_wh = item.get("batteryEnergyWh")
-        soc_pct: float | None = None
-        if energy_wh is not None and max_energy_wh and max_energy_wh > 0:
+        energy_wh = _round_opt(item.get("batteryEnergyWh"), 1)
+        soc_pct = _round_opt(item.get("batteryStateOfChargePercentage"), 1)
+        if soc_pct is None and energy_wh is not None and max_energy_wh and max_energy_wh > 0:
             soc_pct = round((float(energy_wh) / float(max_energy_wh)) * 100.0, 1)
 
-        out.append(
-            {
-                "period_start": item.get("periodStart"),
-                "period_end": item.get("periodEnd"),
-                "battery_action": battery_action,
-                "battery_reason": battery_reason,
-                "solar_action": solar_action,
-                "solar_reason": solar_reason,
-                "action_descriptions": item.get("actionDescriptions") or [],
-                "battery_energy_wh": energy_wh,
-                "projected_soc_pct": soc_pct,
-                "solar_power_w": item.get("solarPowerW"),
-                "load_power_w": item.get("fixedLoadPowerW"),
-                "general_price_cents": item.get("generalUsagePriceCents"),
-                "feed_in_price_cents": item.get("feedInPriceCents"),
-            }
-        )
+        descriptions = item.get("actionDescriptions") or []
+        has_activity = item.get("hasSmartShiftActivity")
+        if has_activity is None:
+            has_activity = bool(decisions or descriptions)
+        else:
+            has_activity = bool(has_activity or decisions or descriptions)
+
+        gen_series = item.get("generalUsageSeriesPriceCents") or {}
+        fit_series = item.get("feedInSeriesPriceCents") or {}
+
+        entry: dict[str, Any] = {
+            "period_start": item.get("periodStart"),
+            "period_end": item.get("periodEnd"),
+            "has_activity": has_activity,
+            "projected_soc_pct": soc_pct,
+            "general_price_cents": _round_opt(item.get("generalUsagePriceCents"), 2),
+            "feed_in_price_cents": _round_opt(item.get("feedInPriceCents"), 2),
+        }
+        if battery_action:
+            entry["battery_action"] = battery_action
+        if battery_reason:
+            entry["battery_reason"] = battery_reason
+        if solar_action:
+            entry["solar_action"] = solar_action
+        if solar_reason:
+            entry["solar_reason"] = solar_reason
+        if descriptions:
+            entry["action_descriptions"] = descriptions
+        if soc_pct is None and energy_wh is not None:
+            entry["battery_energy_wh"] = energy_wh
+        solar_w = _round_opt(item.get("solarPowerW"), 0)
+        if solar_w:
+            entry["solar_power_w"] = int(solar_w)
+        load_w = _round_opt(item.get("fixedLoadPowerW"), 0)
+        if load_w:
+            entry["load_power_w"] = int(load_w)
+        opt_gen = _round_opt(gen_series.get("optimisationPrice"), 2)
+        opt_fit = _round_opt(fit_series.get("optimisationPrice"), 2)
+        if opt_gen is not None and opt_gen != entry["general_price_cents"]:
+            entry["opt_general_price_cents"] = opt_gen
+        if opt_fit is not None and opt_fit != entry["feed_in_price_cents"]:
+            entry["opt_feed_in_price_cents"] = opt_fit
+        out.append(entry)
     return out
+
+
+def normalize_price_windows(
+    site_pricing: dict[str, Any] | None,
+) -> dict[str, dict[str, Any]]:
+    """Normalize sitePricing 30m and 5m meterWindows into stitched past+current+forecast timelines per channel."""
+    if not site_pricing:
+        return {}
+
+    channels: dict[str, dict[str, Any]] = {}
+
+    def _convert_period(
+        p: dict[str, Any], sign: float, kind: str
+    ) -> dict[str, Any]:
+        raw_price = p.get("kwhPriceInCents")
+        ml_price = p.get("mlKwhPriceInCents")
+        prange = p.get("mlKwhPriceRange") or p.get("kwhPriceRange") or {}
+        p_min = prange.get("minInCents")
+        p_max = prange.get("maxInCents")
+
+        price = _round_opt(float(raw_price) * sign, 2) if raw_price is not None else None
+        pred = _round_opt(float(ml_price) * sign, 2) if ml_price is not None else price
+        lo = _round_opt(float(p_min) * sign, 2) if p_min is not None else None
+        hi = _round_opt(float(p_max) * sign, 2) if p_max is not None else None
+        if lo is not None and hi is not None and lo > hi:
+            lo, hi = hi, lo
+
+        item: dict[str, Any] = {
+            "start": p.get("start"),
+            "price_cents": price,
+            "period": kind,
+        }
+        if pred is not None and pred != price:
+            item["predicted_cents"] = pred
+        if lo is not None:
+            item["min_cents"] = lo
+        if hi is not None:
+            item["max_cents"] = hi
+        if p.get("indicator") and str(p.get("indicator")).upper() != "NEUTRAL":
+            item["indicator"] = p.get("indicator")
+        if p.get("renewablePercentage") is not None and kind != "past":
+            item["renewables_pct"] = _round_opt(p.get("renewablePercentage"), 0)
+        if p.get("demandWindow"):
+            item["demand_window"] = True
+        if p.get("estimate") and kind == "current":
+            item["estimate"] = True
+        return item
+
+    for res_key, field_name in (
+        ("timeline_30m", "meterWindows"),
+        ("timeline_5m", "fiveMinMeterWindows"),
+    ):
+        for win in site_pricing.get(field_name) or []:
+            utype = str(win.get("usageType") or "").upper()
+            if not utype:
+                continue
+            # Amber's MarketPeriod stores FEED_IN with retailer-cost sign (-1 = credit/earnings)
+            sign = -1.0 if utype == "FEED_IN" else 1.0
+            ch = channels.setdefault(
+                utype,
+                {
+                    "forecast_info": None,
+                    "current": None,
+                    "timeline_30m": [],
+                    "timeline_5m": [],
+                },
+            )
+            if win.get("forecastInformation") and not ch["forecast_info"]:
+                ch["forecast_info"] = win.get("forecastInformation")
+
+            stitched: list[dict[str, Any]] = []
+            prev_list = win.get("previousPeriods") or []
+            # Keep last 10 previous 30m (5h) / 6 previous 5m (30m) so total sensor attrs stay well under HA's 16KB limit
+            max_prev = 10 if res_key == "timeline_30m" else 6
+            for p in prev_list[-max_prev:]:
+                if isinstance(p, dict):
+                    stitched.append(_convert_period(p, sign, "past"))
+
+            cur = win.get("currentPeriod")
+            if isinstance(cur, dict):
+                cur_item = _convert_period(cur, sign, "current")
+                stitched.append(cur_item)
+                if res_key == "timeline_30m" or ch["current"] is None:
+                    ch["current"] = cur_item
+
+            for p in win.get("forecastPeriods") or []:
+                if isinstance(p, dict):
+                    stitched.append(_convert_period(p, sign, "forecast"))
+
+            ch[res_key] = stitched
+
+    return channels
 
 
 class AmberSmartShiftApiClient:
@@ -205,13 +334,14 @@ class AmberSmartShiftApiClient:
         return sites
 
     async def async_get_smartshift_state(self, site_id: str) -> dict[str, Any]:
-        """Fetch live telemetry, 24h SmartShift plan, active overrides, and settings."""
+        """Fetch live telemetry, 24h SmartShift plan, full price timelines, active overrides, and settings."""
         data = await self.async_graphql(
             QUERY_SMARTSHIFT_STATE,
             variables={
                 "siteId": site_id,
                 "env": AMBER_ENV,
-                "showSolarPrice": False,
+                "showSolarPrice": True,
+                "numberOfPrevFiveMinPeriods": 12,
             },
             operation_name="SmartShiftState",
         )

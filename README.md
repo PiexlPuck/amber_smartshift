@@ -10,6 +10,7 @@ Custom Home Assistant integration (`amber_smartshift`) for **viewing Amber Elect
 > **Unofficial, Unsupported & Fragile Private API Integration**
 >
 > * **One Amber Update Can Break Everything:** Unlike Amber's official public developer REST API (`api.amber.com.au/v1`), this integration talks to Amber Electric's **undocumented internal AWS Cognito and GraphQL endpoints** (`backend.amber.com.au/graphql`) used by the mobile app (`v6.33.0`). Amber does **not** support third-party access to these endpoints and may rename fields, alter GraphQL schemas, change Cognito client IDs/auth flows, or block non-app traffic at any time—**a single backend or app update from Amber can break part or all of this integration overnight without warning.**
+> * **Best-Effort Maintenance:** I will **attempt to keep this integration working** as Amber updates their app and backend (feel free to open an issue on this repository if a breaking change occurs), but fixes cannot be guaranteed or immediate—please do not rely on this integration as your sole safety-critical control path.
 > * **Not Affiliated with or Endorsed by Amber Electric:** Do **not** contact Amber Support or post issues on `amberelectric/public-api` if this integration stops working or behaves unexpectedly.
 > * **Financial & Hardware Risk (Wholesale Market Exposure):** Triggering manual overrides (*Charge*, *Dispatch/Discharge*, *Preserve*, *Self-Consume*), toggling SmartShift automation or solar curtailment, or changing battery reserve percentages directly affects real-world grid imports/exports at live wholesale NEM spot prices. A broken automation, failed cancel command, or API schema change during a price spike or negative feed-in event can cost you real money or drain/fill your battery unexpectedly. **Always keep failsafe notifications and check the official Amber app.**
 > * **Do Not Combine with Local Inverter Control While SmartShift Is Active:** If SmartShift automation is enabled, Amber's cloud VPP continuously sends dispatch targets to your inverter OEM cloud. Running competing local Modbus/API battery-control automations in Home Assistant at the same time will cause command conflicts and erratic inverter behaviour.
@@ -21,8 +22,12 @@ Custom Home Assistant integration (`amber_smartshift`) for **viewing Amber Elect
 ## Features
 
 * **Zero Extra Dependencies:** Pure-Python async AWS Cognito SRP login + automatic background `refreshToken` renewal.
-* **SmartShift 24h Plan (`sensor.<site>_smartshift_plan`):**
-  * Current planned action state plus full `forecast` intervals and grouped `schedule_blocks` (start/end time, planned battery & solar decisions, decision reasons, projected battery Wh & SoC %, and forecast import/feed-in prices).
+* **SmartShift 24h Plan & "When Will It Do Something?" Sensors:**
+  * `sensor.<site>_next_smartshift_action` — Shows the exact local time window and action of SmartShift's next scheduled intervention (e.g. `17:30–19:30 — Dispatching battery to grid` or `None scheduled (Self-Consume)`), plus `minutes_until_start` and `planned_events` (filtered strictly to active charge / dispatch / preserve / solar-curtailment windows, with passive self-consume noise stripped out).
+  * `sensor.<site>_next_smartshift_action_time` — Native Home Assistant `timestamp` sensor for the start of the next scheduled SmartShift event (renders as `"in 2 hours"` / `"Today at 5:30 PM"` and works directly in Home Assistant `time` automation triggers).
+  * `sensor.<site>_smartshift_plan` — Full `past` + 24h `forecast` intervals, `planned_events`, and contiguous `schedule_blocks` (with projected SoC `%`, battery Wh, solar W, house load W, prices, and decision reasons).
+* **Full Grid Cost & Feed-In Price Timelines (Past + Live + 24h Forecast):**
+  * `sensor.<site>_current_import_price` & `sensor.<site>_current_feed_in_price` include full stitched **`timeline_30m`** (past + current + ~24h forecast) and **`timeline_5m`** (high-resolution 5-minute intervals) attributes with `price_cents`, `predicted_cents`, `min_cents`/`max_cents` range bands, `demand_window`, and `renewables_pct`.
 * **Live Behind-the-Meter Telemetry:**
   * Battery SoC (`%`), Stored Energy (`Wh`), Battery Power (`W`), Solar Power (`W`), Household Load (`W`), Grid Power (`W`), Live Import & Feed-In Prices (`c/kWh`), Renewables (`%`), Operating State, and Active Override status (including live cost/earnings accumulated during an active override).
 * **Cost, Earnings & Bill Preview Sensors (`AUD` & `kWh`):**
@@ -65,36 +70,58 @@ python3 cli_test.py --email you@example.com
 
 *(Replace `amber_smartshift_my_home` below with your device's entity prefix shown in Home Assistant.)*
 
-### 1. Upcoming SmartShift Schedule Table (Native Markdown Card)
+### 1. "When Will SmartShift Do Something?" Card (Native Markdown Card)
+
+Shows only active scheduled SmartShift actions (charging, dispatching, preserving, or curtailing solar), plus a live countdown and full 24h block schedule:
 
 ```yaml
 type: markdown
-title: SmartShift Upcoming Plan
+title: SmartShift Scheduled Actions
 content: >
   **Now:** {{ states('sensor.amber_smartshift_my_home_operating_state') }}
-  ({{ state_attr('sensor.amber_smartshift_my_home_operating_state', 'power_state_action_description') or 'Auto' }})
+  · **Next Action:** {{ states('sensor.amber_smartshift_my_home_next_smartshift_action') }}
+  {% set mins = state_attr('sensor.amber_smartshift_my_home_next_smartshift_action', 'minutes_until_start') %}
+  {% if mins is not none and mins > 0 %}(starts in **{{ mins }} min**){% endif %}
   {% set ov = states('sensor.amber_smartshift_my_home_active_override') %}
   {% if ov != 'none' %}
   ⚠️ **Manual Override Active:** `{{ ov }}` until {{ as_timestamp(state_attr('sensor.amber_smartshift_my_home_active_override', 'valid_to')) | timestamp_custom('%H:%M') }}
   {% endif %}
 
-  | Time | Planned Action | SoC | Import / FiT | Reason |
+  {% set events = state_attr('sensor.amber_smartshift_my_home_next_smartshift_action', 'planned_events') or [] %}
+  {% if events | count > 0 %}
+  #### ⚡ Planned SmartShift Interventions
+  | Time | Action | SoC | Avg Buy / FiT | Why |
   | :--- | :--- | :---: | :---: | :--- |
-  {% for b in state_attr('sensor.amber_smartshift_my_home_smartshift_plan', 'schedule_blocks') or [] -%}
-  | {{ as_timestamp(b.start) | timestamp_custom('%H:%M') }}–{{ as_timestamp(b.end) | timestamp_custom('%H:%M') }} | **{{ b.battery_action }}** | {{ b.start_soc_pct }}%→{{ b.end_soc_pct }}% | {{ b.general_price_cents | round(1) }}c / {{ b.feed_in_price_cents | round(1) }}c | {{ b.reason or '-' }} |
+  {% for ev in events -%}
+  | **{{ as_timestamp(ev.start) | timestamp_custom('%H:%M') }}–{{ as_timestamp(ev.end) | timestamp_custom('%H:%M') }}** | **{{ ev.description }}** | {{ ev.start_soc_pct }}%→{{ ev.end_soc_pct }}% | {{ ev.avg_import_cents }}c / {{ ev.avg_feed_in_cents }}c | {{ ev.reason or '-' }} |
   {% endfor %}
+  {% else %}
+  *No active grid charge, dispatch, or curtailment scheduled in the next 24h — battery will self-consume.*
+  {% endif %}
+
+  <details><summary>Full 24h Timeline Blocks</summary>
+
+  | Time | Mode | SoC | Buy / FiT |
+  | :--- | :--- | :---: | :---: |
+  {% for b in state_attr('sensor.amber_smartshift_my_home_smartshift_plan', 'schedule_blocks') or [] -%}
+  | {{ as_timestamp(b.start) | timestamp_custom('%H:%M') }}–{{ as_timestamp(b.end) | timestamp_custom('%H:%M') }} | {{ b.battery_action }} | {{ b.start_soc_pct }}%→{{ b.end_soc_pct }}% | {{ b.general_price_cents }}c / {{ b.feed_in_price_cents }}c |
+  {% endfor %}
+  </details>
 ```
 
-### 2. 24-Hour Projected Battery SoC & Price Chart (`custom:apexcharts-card`)
+### 2. Full Past + 24h Grid Cost, Feed-In Price & SmartShift Battery Timeline (`custom:apexcharts-card`)
+
+Plots the complete **Grid Import Price** and **Feed-In Price** timelines (`timeline_30m`: past + current + 24h forecast), **Projected Battery SoC %**, and highlights **intervals where SmartShift is scheduled to take action**:
 
 ```yaml
 type: custom:apexcharts-card
 header:
   show: true
-  title: SmartShift 24h Battery & Price Plan
-graph_span: 24h
+  title: Full Price & SmartShift Plan Timeline
+graph_span: 28h
 span:
   start: minute
+  offset: -4h
 now:
   show: true
   label: Now
@@ -104,39 +131,56 @@ yaxis:
     max: 100
     apex_config:
       title:
-        text: "SoC %"
+        text: "Battery SoC %"
   - id: price
     opposite: true
     apex_config:
       title:
-        text: "c/kWh"
+        text: "Price (c/kWh)"
 series:
-  - entity: sensor.amber_smartshift_my_home_smartshift_plan
-    name: Projected Battery SoC (%)
-    yaxis_id: soc
-    type: area
-    stroke_width: 2
-    data_generator: |
-      const forecast = entity.attributes.forecast || [];
-      return forecast.map(p => [new Date(p.period_start).getTime(), p.projected_soc_pct]);
-  - entity: sensor.amber_smartshift_my_home_smartshift_plan
-    name: Import Price (c/kWh)
+  - entity: sensor.amber_smartshift_my_home_current_import_price
+    name: Grid Import Cost (c/kWh)
     yaxis_id: price
     type: line
     curve: stepline
     stroke_width: 2
+    color: "#f59e0b"
     data_generator: |
-      const forecast = entity.attributes.forecast || [];
-      return forecast.map(p => [new Date(p.period_start).getTime(), p.general_price_cents]);
-  - entity: sensor.amber_smartshift_my_home_smartshift_plan
+      const tl = entity.attributes.timeline_30m || [];
+      return tl.map(p => [new Date(p.start).getTime(), p.predicted_cents ?? p.price_cents]);
+  - entity: sensor.amber_smartshift_my_home_current_feed_in_price
     name: Feed-In Price (c/kWh)
     yaxis_id: price
     type: line
     curve: stepline
     stroke_width: 2
+    color: "#10b981"
+    data_generator: |
+      const tl = entity.attributes.timeline_30m || [];
+      return tl.map(p => [new Date(p.start).getTime(), p.predicted_cents ?? p.price_cents]);
+  - entity: sensor.amber_smartshift_my_home_smartshift_plan
+    name: Projected Battery SoC (%)
+    yaxis_id: soc
+    type: area
+    stroke_width: 2
+    opacity: 0.2
+    color: "#3b82f6"
+    data_generator: |
+      const past = entity.attributes.past || [];
+      const forecast = entity.attributes.forecast || [];
+      return [...past, ...forecast].map(p => [new Date(p.period_start).getTime(), p.projected_soc_pct]);
+  - entity: sensor.amber_smartshift_my_home_smartshift_plan
+    name: SmartShift Active Event (SoC %)
+    yaxis_id: soc
+    type: column
+    color: "#a855f7"
+    opacity: 0.45
     data_generator: |
       const forecast = entity.attributes.forecast || [];
-      return forecast.map(p => [new Date(p.period_start).getTime(), p.feed_in_price_cents]);
+      return forecast.map(p => [
+        new Date(p.period_start).getTime(),
+        p.has_activity ? (p.projected_soc_pct ?? 100) : null
+      ]);
 ```
 
 ### 3. Current Bill Breakdown Card (Native Markdown Card)
